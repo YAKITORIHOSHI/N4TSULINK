@@ -286,14 +286,11 @@ fn shell_command(text: &str) -> Command {
 
 #[cfg(windows)]
 fn shell_command(text: &str) -> Command {
-    use base64::{Engine as _, prelude::BASE64_STANDARD};
-
-    // Encoded, so quotes in the command reach PowerShell unchanged.
     let script = format!(
         "$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n{text}\nexit $(if ($?) {{0}} elseif ($LASTEXITCODE) {{$LASTEXITCODE}} else {{1}})"
     );
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let mut command = Command::new(shell());
+    // Not encoded, because PowerShell would then wrap its error messages in XML.
     command.args([
         "-NoProfile",
         "-NonInteractive",
@@ -301,8 +298,8 @@ fn shell_command(text: &str) -> Command {
         "Bypass",
         "-OutputFormat",
         "Text",
-        "-EncodedCommand",
-        &BASE64_STANDARD.encode(utf16),
+        "-Command",
+        &script,
     ]);
     command
 }
@@ -1006,6 +1003,20 @@ mod tests {
             .run_command(run(r#"echo "héllo 'there'""#, 20, false))
             .await;
         assert_eq!(quoted.unwrap().trim_end(), "Exit code 0\nhéllo 'there'");
+        let odd = r#"a "b" \" \\ %PATH% | & > ^ 日本 \"#;
+        let print = if cfg!(windows) { "echo" } else { "printf %s" };
+        let printed = run(&format!("{print} '{odd}'"), 20, false);
+        let printed = computer.run_command(printed).await.unwrap();
+        assert_eq!(printed.trim_end(), format!("Exit code 0\n{odd}"));
+        let wrong = if cfg!(windows) {
+            "Write-Error 'as plain text'"
+        } else {
+            "echo 'as plain text' >&2; false"
+        };
+        let wrong = computer.run_command(run(wrong, 20, false)).await.unwrap();
+        assert!(wrong.starts_with("Exit code 1\n"), "{wrong}");
+        assert!(wrong.contains("as plain text"), "{wrong}");
+        assert!(!wrong.contains("CLIXML"), "{wrong}");
         let failed = computer.run_command(run("exit 7", 20, false)).await;
         assert_eq!(failed.unwrap().trim_end(), "Exit code 7");
         assert!(computer.shared.commands.lock().unwrap().is_empty());

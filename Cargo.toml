@@ -29,7 +29,6 @@ rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 eframe = { version = "0.34.3", default-features = false, features = ["glow", "wayland", "x11"] }
 
 [target.'cfg(windows)'.dependencies]
-base64 = "0.22"
 eframe = { version = "0.34.3", default-features = false, features = ["wgpu_no_default_features"] }
 tray-icon = { version = "0.28", default-features = false }
 wgpu = { version = "29.0.1", default-features = false, features = ["dx12", "vulkan"] }

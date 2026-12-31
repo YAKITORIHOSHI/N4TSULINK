@@ -6,6 +6,7 @@ N4TSULINK is in **BETA**: it works, but expect changes and tell us about [proble
 - **Project folders.** Choose up to 10 folders under **Folders**, and apps know where to work. Without any, they start in your home folder.
 - **It stays in the system tray** when you close the window, with your link still online. Quit from the tray icon. You can turn this off under **Setup**.
 - **It updates itself.** Version 0.1.0 cannot do that yet, so install this one by hand on each device, once.
+- **Fixed on Windows:** error messages from commands reach the app as plain text, no longer wrapped in XML.
 
 **Before you update from 0.1.0:** each device keeps its own permissions, and they now also hold for apps that come through your other devices. If you chose **Allow** somewhere, look at **Permissions** there, or turn the bridge off under **Devices**. If a connected app does not know about your devices yet, disconnect it and connect it again with the same link.
 
