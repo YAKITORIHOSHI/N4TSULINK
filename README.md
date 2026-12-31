@@ -97,12 +97,13 @@ Every tool except `list_devices` takes a `device`. Without one, it works on the 
 
 ## Choose where apps work
 
-Under **Folders**, list up to 10 project folders. An app sees the list as soon as it connects, and `computer_info` and `list_devices` show it too.
+Under **Folders**, list up to 10 project folders, and switch on the ones that apps should use now.
 
-- Work starts in the first folder: that is where commands run and relative paths begin, unless the app names another one. Select **Start here** to move a folder to the top.
-- Without a list, work starts in your home folder, such as `/home/you` or `C:\Users\you`.
+- Apps see all the folders that are on. None of them comes first: the app picks by what you ask.
+- Commands and relative paths start in your home folder, such as `/home/you` or `C:\Users\you`, unless the app names a folder. If no folder is on, apps work in your home folder.
+- When an app needs something outside these folders, it is told to ask you first in your chat. If you agree, it can go there.
+- You can switch folders while an app is connected. It hears about it with its next answer from outside the folders that are on, or when it asks for `computer_info`.
 - Each device has its own list, which you set on that device.
-- If the first folder is missing, for example because its drive is not connected, the app is told so instead of working somewhere else.
 - **The list is a guide, not a lock.** What apps may open anywhere on the computer is up to the permissions below. Apps cannot change the list with the file tools.
 
 ## Choose what apps may do
@@ -168,7 +169,7 @@ N4TSULINK looks for a new version when it starts and every six hours, and instal
 ```bash
 n4tsulink serve   # go online and show the link, until you press Ctrl+C
 n4tsulink stdio   # for an app on this computer, which starts it by itself
-n4tsulink folders add ~/my-project   # add a project folder, or remove one
+n4tsulink folders add ~/my-project   # add a project folder, or remove it, or switch it on or off
 n4tsulink update  # install the newest version now
 n4tsulink devices # show your devices, and which of them are ready
 n4tsulink bridge off   # keep this computer apart from your other devices, or on

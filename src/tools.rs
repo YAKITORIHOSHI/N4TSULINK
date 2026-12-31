@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     bridge::{Bridge, Visitor},
-    folders::{Folders, home},
+    folders::{Folders, home, resolve},
     link::{load_switch, random_hex, settings_file},
     permissions::{Kind, Permissions, Rules},
 };
@@ -356,7 +356,7 @@ fn failure(path: &Path) -> impl Fn(std::io::Error) -> String {
 struct RunCommand {
     /// The command, written for the shell that computer_info reports.
     command: String,
-    /// Folder to run it in. Left out, it is the first project folder that computer_info lists, or the home folder if there is none.
+    /// Folder to run it in, such as the project folder that you work in. The home folder when left out.
     folder: Option<String>,
     /// Seconds to wait for it to finish, up to 50. The default is 20.
     wait_seconds: Option<u64>,
@@ -389,7 +389,7 @@ struct CommandId {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ReadFile {
-    /// Absolute path, or one that begins in the first project folder that computer_info lists.
+    /// Absolute path, or one that begins in the home folder.
     path: String,
     /// First line to read, counted from 1.
     first_line: Option<usize>,
@@ -399,7 +399,7 @@ struct ReadFile {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct WriteFile {
-    /// Absolute path, or one that begins in the first project folder that computer_info lists.
+    /// Absolute path, or one that begins in the home folder.
     path: String,
     /// The complete new content.
     content: String,
@@ -407,7 +407,7 @@ struct WriteFile {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct EditFile {
-    /// Absolute path, or one that begins in the first project folder that computer_info lists.
+    /// Absolute path, or one that begins in the home folder.
     path: String,
     /// The exact text to replace. It must occur once, unless replace_all is set.
     old_text: String,
@@ -420,7 +420,7 @@ struct EditFile {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ListFolder {
-    /// Absolute path, or one that begins in the first project folder that computer_info lists.
+    /// Absolute path, or one that begins in the home folder.
     path: String,
 }
 
@@ -538,22 +538,18 @@ impl Computer {
             home().display()
         );
         let found = self.shared.folders.found().await;
-        for (index, (folder, there)) in found.iter().enumerate() {
-            let start = match index {
-                0 => ", where commands and relative paths start",
-                _ => "",
-            };
+        for (folder, there) in &found {
             let missing = if *there {
                 ""
             } else {
                 ", which is not there now"
             };
-            info.push_str(&format!("\n- {folder}{start}{missing}"));
+            info.push_str(&format!("\n- {folder}{missing}"));
         }
         if found.is_empty() {
-            info.push_str(" none chosen, so work starts in the home folder");
+            info.push_str(" none in use");
         }
-        info
+        info + "\n" + &self.shared.folders.advice()
     }
 
     #[tool(
@@ -567,10 +563,7 @@ impl Computer {
     )]
     async fn run_command(&self, Parameters(request): Parameters<RunCommand>) -> Reply {
         let asked = Instant::now();
-        let folder = self
-            .shared
-            .folders
-            .resolve(request.folder.as_deref().unwrap_or_default())?;
+        let folder = resolve(request.folder.as_deref().unwrap_or_default());
         // The folder comes first, so that a command cannot end with a false one.
         let question = format!("In {}:\n\n{}", shown(&folder), request.command);
         self.permit("run_command", Kind::Run, &request.command, &question)
@@ -719,7 +712,7 @@ impl Computer {
         annotations(title = "Read file", read_only_hint = true, open_world_hint = false)
     )]
     async fn read_file(&self, Parameters(request): Parameters<ReadFile>) -> Reply {
-        let path = self.shared.folders.resolve(&request.path)?;
+        let path = resolve(&request.path);
         self.permit("read_file", Kind::Read, &request.path, &shown(&path))
             .await?;
         let file = fs::File::open(&path).map_err(failure(&path))?;
@@ -768,7 +761,7 @@ impl Computer {
         )
     )]
     async fn write_file(&self, Parameters(request): Parameters<WriteFile>) -> Reply {
-        let path = self.shared.folders.resolve(&request.path)?;
+        let path = resolve(&request.path);
         let exists = if path.exists() { "Replace" } else { "Create" };
         let question = format!("{exists} {} with:\n\n{}", shown(&path), request.content);
         self.permit("write_file", Kind::Change, &request.path, &question)
@@ -795,7 +788,7 @@ impl Computer {
         )
     )]
     async fn edit_file(&self, Parameters(request): Parameters<EditFile>) -> Reply {
-        let path = self.shared.folders.resolve(&request.path)?;
+        let path = resolve(&request.path);
         let every = if request.replace_all {
             " everywhere"
         } else {
@@ -826,7 +819,7 @@ impl Computer {
         annotations(title = "List folder", read_only_hint = true, open_world_hint = false)
     )]
     async fn list_folder(&self, Parameters(request): Parameters<ListFolder>) -> Reply {
-        let path = self.shared.folders.resolve(&request.path)?;
+        let path = resolve(&request.path);
         let question = format!("List the folder {}", shown(&path));
         self.permit("list_folder", Kind::Read, &request.path, &question)
             .await?;
@@ -911,9 +904,27 @@ impl ServerHandler for Computer {
                 }
                 _ => return Err(ErrorData::invalid_params("device must be a name", None)),
             }
-            tools()
+            let place = match &*request.name {
+                "run_command" => arguments.get("folder"),
+                "read_file" | "write_file" | "edit_file" | "list_folder" => arguments.get("path"),
+                _ => {
+                    return tools()
+                        .call(ToolCallContext::new(self, request, context))
+                        .await;
+                }
+            };
+            let place = place.and_then(Value::as_str).map(str::to_owned);
+            let mut response = tools()
                 .call(ToolCallContext::new(self, request, context))
-                .await
+                .await?;
+            if let CallToolResponse::Complete(result) = &mut response
+                && result.is_error != Some(true)
+                && let Some(note) = self.shared.folders.reminder(place.as_deref())
+            {
+                // Apart from the answer, so that nobody takes it for a part of a file.
+                result.content.push(ContentBlock::text(note));
+            }
+            Ok(response)
         };
         tokio::select! {
             result = call => result,

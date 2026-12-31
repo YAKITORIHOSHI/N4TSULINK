@@ -1193,6 +1193,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_that_is_switched_is_heard_of_at_once() {
+        let alpha = open(9, "alpha", Shared::allowing_all()).await;
+        let beta = open(9, "beta", Shared::allowing_all()).await;
+        let app = App::new(&alpha).await;
+        let root = std::env::temp_dir().join(format!("n4tsulink-switch-on-{}", std::process::id()));
+        let (site, game) = (root.join("site"), root.join("game"));
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        // What the app hears besides the answer itself.
+        let note = async |device: &str, tool: &str, place: Option<&std::path::Path>| {
+            let mut arguments = json!({"device": device, "command": "echo hi"});
+            if let Some(place) = place {
+                arguments["folder"] = json!(place);
+                arguments["path"] = json!(place);
+            }
+            let reply = app.send(tool, arguments).await;
+            let content = reply["result"]["content"].as_array().unwrap().clone();
+            assert!(content.len() <= 2, "{reply}");
+            content
+                .get(1)
+                .map(|note| note["text"].as_str().unwrap().to_owned())
+        };
+        assert_eq!(note("beta", "run_command", None).await, None);
+
+        beta.folders.set(&[(&site, true), (&game, false)]);
+        for device in ["beta", "alpha"] {
+            let at_home = note(device, "run_command", None).await;
+            assert_eq!(at_home.is_some(), device == "beta", "each has its own list");
+        }
+        assert_eq!(note("beta", "run_command", Some(&site)).await, None);
+        assert_eq!(note("beta", "list_folder", Some(&site)).await, None);
+        assert_eq!(note("beta", "list_commands", None).await, None);
+        let outside = note("beta", "list_folder", Some(&game)).await.unwrap();
+        assert!(outside.contains(site.to_str().unwrap()), "{outside}");
+        assert!(!outside.contains(game.to_str().unwrap()), "{outside}");
+
+        beta.folders.set(&[(&site, false), (&game, true)]);
+        assert_eq!(note("beta", "run_command", Some(&game)).await, None);
+        assert!(note("beta", "run_command", Some(&site)).await.is_some());
+        let info = app.ask("computer_info", json!({"device": "beta"})).await;
+        let info = info.unwrap();
+        assert!(info.contains(game.to_str().unwrap()) && !info.contains(site.to_str().unwrap()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_lost_device_is_reported() {
         let alpha = open(7, "alpha", Shared::allowing_all()).await;
         let app = App::new(&alpha).await;

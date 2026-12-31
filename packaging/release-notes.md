@@ -1,12 +1,17 @@
 N4TSULINK is in **BETA**: it works, but expect changes and tell us about [problems](https://github.com/YAKITORIHOSHI/N4TSULINK/issues).
 
+**New in 0.2.1**
+
+- **A switch for each project folder.** Under **Folders**, switch on the ones that apps should use now. Apps see all of them, and none comes first.
+- **Work starts in your home folder,** also when you have project folders. The app names the folder that it works in.
+- **Apps ask before they look elsewhere.** They are told to ask you in your chat when they need something outside those folders. Nothing is locked, so you can say yes.
+
 **New in 0.2.0**
 
 - **One link reaches all your devices.** An app that has the link of one computer can use your other computers too, as long as they are on the same Tailscale account and N4TSULINK runs on them. The **Devices** page shows which ones are ready.
-- **Project folders.** Choose up to 10 folders under **Folders**, and apps know where to work. Without any, they start in your home folder.
+- **Project folders.** Choose up to 10 folders under **Folders**, and apps know where to work.
 - **It stays in the system tray** when you close the window, with your link still online. Quit from the tray icon. You can turn this off under **Setup**.
-- **It updates itself.** Version 0.1.0 cannot do that yet, so install this one by hand on each device, once.
-- **Fixed on Windows:** error messages from commands reach the app as plain text, no longer wrapped in XML.
+- **It updates itself.** Version 0.1.0 cannot do that yet, so install the new version by hand on that device, once.
 
 **Before you update from 0.1.0:** each device keeps its own permissions, and they now also hold for apps that come through your other devices. If you chose **Allow** somewhere, look at **Permissions** there, or turn the bridge off under **Devices**. If a connected app does not know about your devices yet, disconnect it and connect it again with the same link.
 

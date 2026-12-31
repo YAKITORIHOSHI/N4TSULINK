@@ -1,6 +1,7 @@
 //! The window.
 
 use std::{
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -14,7 +15,7 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 
 use crate::{
     bridge::{Devices, Door, Reach},
-    folders::{Folders, Found, MOST, describe, home},
+    folders::{Folder, Found, MOST, describe, home, resolve},
     guides::{Guide, guides},
     link::{Address, Setup, State},
     permissions::{Kind, Question, Rule},
@@ -688,14 +689,14 @@ impl<'a> App<'a> {
     fn folders(&mut self, ui: &mut Ui) {
         ui.label(strong("Where should apps work?", 21.0, INK));
         ui.label(text(
-            "Apps see this list as soon as they connect, and start in the first folder. The list only guides them. What they may open anywhere on this computer is up to Permissions.",
+            "Apps work in the folders that are on, and pick by what you ask. Commands start in your home folder. If an app needs something outside, it is told to ask you first. Nothing is locked: what apps can open is up to Permissions.",
             13.0,
             MUTED,
         ));
         ui.add_space(6.0);
         let shared = Arc::clone(&self.session.shared);
         let looking = Arc::clone(&shared);
-        let look = || async move { looking.folders.found().await };
+        let look = || async move { looking.folders.found_all().await };
         let found = self.folders.watch(ui.ctx(), &self.session.runtime, look);
         let list = shared.folders.list();
         let mut changed = None;
@@ -705,43 +706,36 @@ impl<'a> App<'a> {
                     ui.label(strong(home().display().to_string(), 14.5, INK));
                 });
                 ui.label(text(
-                    "Your home folder. Apps start here until you add a project folder.",
+                    "Your home folder. Apps work here until you add a project folder.",
                     12.5,
                     MUTED,
                 ));
             });
         }
-        for (index, folder) in list.iter().enumerate() {
-            let name = folder.display().to_string();
-            let there = found
-                .iter()
-                .flatten()
-                .all(|(known, there)| *known != name || *there);
-            ui.push_id(index, |ui| {
-                card(ui, |ui| {
-                    let (color, state) = match (there, index) {
-                        (false, _) => (CORAL, "Not there now"),
-                        (true, 0) => (MINT, "Apps start here"),
-                        _ => (MUTED, ""),
-                    };
-                    titled(ui, &name, color, state);
-                    if !there {
-                        ui.label(text(
-                            "It may have been moved or deleted, or its drive is not connected.",
-                            12.5,
-                            MUTED,
-                        ));
+        // Two beside each other in a large window.
+        let columns = if ui.available_width() < 900.0 { 1 } else { 2 };
+        for row in list.chunks(columns) {
+            ui.columns(columns, |columns| {
+                for (folder, ui) in row.iter().zip(columns) {
+                    let there = found
+                        .iter()
+                        .flatten()
+                        .all(|(known, there)| *there || Path::new(known) != folder.path);
+                    match project(ui, folder, there) {
+                        Some(Choice::Switch(on)) => {
+                            changed = Some(shared.folders.switch(&folder.path, on));
+                        }
+                        Some(Choice::Remove) => {
+                            changed = Some(shared.folders.remove(&folder.path));
+                        }
+                        None => {}
                     }
-                    ui.horizontal(|ui| {
-                        if index > 0 && theme::button(ui, "Start here", false).clicked() {
-                            changed = Some(shared.folders.start_in(folder));
-                        }
-                        if theme::button(ui, "Remove", false).clicked() {
-                            changed = Some(shared.folders.remove(folder));
-                        }
-                    });
-                });
+                }
             });
+        }
+        if !list.is_empty() && list.iter().all(|folder| !folder.on) {
+            let none = "None is on, so apps work in your home folder.";
+            ui.label(text(none, 13.0, MUTED));
         }
         ui.add_space(6.0);
         if list.len() < MOST {
@@ -806,8 +800,7 @@ impl<'a> App<'a> {
         if typed.is_empty() {
             return Ok(());
         }
-        // Without a list, a relative path would begin at home, which is what people expect here.
-        let folder = Folders::default().resolve(typed).unwrap_or_default();
+        let folder = resolve(typed);
         ensure!(folder.is_dir(), "{} is not a folder here", folder.display());
         self.session.shared.folders.add(folder)?;
         self.typed.clear();
@@ -1108,6 +1101,51 @@ fn titled(ui: &mut Ui, name: &str, color: egui::Color32, state: &str) {
             });
         });
     });
+}
+
+enum Choice {
+    Switch(bool),
+    Remove,
+}
+
+/// A project folder with its switch.
+fn project(ui: &mut Ui, folder: &Folder, there: bool) -> Option<Choice> {
+    let whole = folder.path.display().to_string();
+    let name = folder.path.file_name().unwrap_or(folder.path.as_os_str());
+    let name = name.to_string_lossy();
+    let (color, place) = if there {
+        (MUTED, whole.clone())
+    } else {
+        (CORAL, format!("Not there now: {whole}"))
+    };
+    let mut choice = None;
+    ui.push_id(&folder.path, |ui| {
+        card(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                // The width of the switch and the button.
+                let room = vec2(ui.available_width() - 207.0, 44.0);
+                ui.allocate_ui_with_layout(room, Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(room.x);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.add_space(4.0);
+                    let ink = if folder.on { INK } else { MUTED };
+                    for line in [strong(name, 14.5, ink), text(place, 12.5, color)] {
+                        ui.add(Label::new(line).truncate()).on_hover_text(&whole);
+                    }
+                });
+                if let Some(on) = choose(ui, &[(true, "On"), (false, "Off")], folder.on) {
+                    choice = Some(Choice::Switch(on));
+                }
+                let middle = Layout::left_to_right(Align::Center);
+                ui.allocate_ui_with_layout(vec2(88.0, 44.0), middle, |ui| {
+                    if theme::button(ui, "Remove", false).clicked() {
+                        choice = Some(Choice::Remove);
+                    }
+                });
+            });
+        });
+    });
+    choice
 }
 
 fn device(ui: &mut Ui, name: &str, color: egui::Color32, state: &str, detail: &str) {

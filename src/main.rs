@@ -40,8 +40,8 @@ Usage: n4tsulink [COMMAND]
   permit read|change|run allow|ask|block
                 Change it. Without a window, ask refuses, because nobody can answer
   folders       Show the project folders, where apps should work
-  folders add|remove FOLDER
-                Change the list. Work starts in the first one, or at home without any
+  folders add|remove|on|off FOLDER
+                Change the list, or switch one of them on or off
   devices       Show your other devices, and which of them apps can use through this one
   bridge on|off Let your devices reach each other through this computer, or not
   update        Install the newest version now
@@ -91,18 +91,26 @@ fn run() -> Result<()> {
             Ok(())
         }
         ["folders"] => {
-            for (folder, there) in Runtime::new()?.block_on(Folders::load().found()) {
-                println!("{folder}{}", if there { "" } else { "  (not there now)" });
+            let folders = Folders::load();
+            let found = Runtime::new()?.block_on(folders.found_all());
+            for (folder, (name, there)) in folders.list().iter().zip(found) {
+                let state = if folder.on { "on " } else { "off" };
+                let missing = if there { "" } else { "  (not there now)" };
+                println!("{state}  {name}{missing}");
             }
             Ok(())
         }
-        ["folders", change @ ("add" | "remove"), folder] => {
+        [
+            "folders",
+            change @ ("add" | "remove" | "on" | "off"),
+            folder,
+        ] => {
             let folder = std::path::absolute(folder)?;
             let folders = Folders::load();
-            if *change == "add" {
-                folders.add(folder)?;
-            } else {
-                folders.remove(&folder)?;
+            match *change {
+                "add" => folders.add(folder)?,
+                "remove" => folders.remove(&folder)?,
+                on => folders.switch(&folder, on == "on")?,
             }
             println!("Restart N4TSULINK to use the new list.");
             Ok(())

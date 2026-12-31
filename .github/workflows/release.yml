@@ -69,12 +69,14 @@ jobs:
           Start-Sleep 4
           Save-Screen tray
           if ($app.HasExited) { throw "Closing the window ended the app" }
+          $app.Refresh()
+          if ($app.MainWindowTitle -eq "N4TSULINK") { throw "The window stayed open" }
           $second = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru
           if (-not $second.WaitForExit(10000)) { throw "A second copy stayed open" }
           Start-Sleep 4
           Save-Screen back
           $app.Refresh()
-          if ($app.MainWindowHandle -eq 0) { throw "The window did not come back" }
+          if ($app.MainWindowTitle -ne "N4TSULINK") { throw "The window did not come back" }
           Stop-Process $app
       - if: always()
         uses: actions/upload-artifact@v4
