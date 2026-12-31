@@ -90,6 +90,9 @@ pub struct Session {
     events: mpsc::Receiver<Event>,
     tray: Option<Tray>,
     keep_in_tray: bool,
+    /// Started at sign-in, and the user has not opened the window yet. Until then, it is in the
+    /// tray, whatever the user chose for closing the window.
+    unseen: bool,
     /// The user went online from the tray, and has not yet seen how that went.
     going_online: bool,
     /// Set once the program is to end, with the words for starting it anew after an update.
@@ -163,6 +166,7 @@ impl Session {
             events,
             tray: None,
             keep_in_tray: load_switch(TRAY_SETTING),
+            unseen: false,
             going_online: false,
             end: None,
         };
@@ -222,7 +226,7 @@ impl Session {
 
     /// Whether closing the window leaves everything else running.
     pub fn stays_in_tray(&self) -> bool {
-        self.keep_in_tray && self.tray.is_some()
+        (self.keep_in_tray || self.unseen) && self.tray.is_some()
     }
 
     pub fn keep_in_tray(&self) -> bool {
@@ -241,7 +245,7 @@ impl Session {
     }
 
     fn show_in_tray(&mut self) {
-        if !self.keep_in_tray {
+        if !(self.keep_in_tray || self.unseen) {
             self.tray = None;
         } else if self.tray.is_none() {
             let (look, caller) = (self.look(), Arc::clone(&self.caller));
@@ -464,10 +468,11 @@ pub fn run(runtime: Runtime, words: &[&str]) -> Result<()> {
     let mut open = !(hidden && session.stays_in_tray());
     let mut quietly = hidden || has("quiet");
     if at_sign_in {
+        session.unseen = true;
         let until = Instant::now() + TRAY_AFTER;
         let called = session.wait(|session| {
             session.show_in_tray();
-            !session.keep_in_tray || session.tray.is_some() || Instant::now() >= until
+            session.tray.is_some() || Instant::now() >= until
         });
         // Without an icon, the window has to show that N4TSULINK runs.
         open = !session.is_ending() && (called || !session.stays_in_tray());
@@ -475,6 +480,7 @@ pub fn run(runtime: Runtime, words: &[&str]) -> Result<()> {
     }
     loop {
         if open {
+            session.unseen = false;
             app::open(&mut session, quietly)?;
             // A tray that was not there yet when N4TSULINK started may be there by now.
             session.show_in_tray();

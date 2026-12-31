@@ -529,7 +529,7 @@ impl<'a> App<'a> {
                 self.problem = startup::switch(on).err().map(|error| format!("{error:#}."));
                 self.startup.renew();
             }
-            let how = if self.session.stays_in_tray() {
+            let how = if self.session.has_tray() || !self.session.keep_in_tray() {
                 "N4TSULINK opens in the system tray, without its window."
             } else {
                 "N4TSULINK opens with its window, because it has no icon in the tray."

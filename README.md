@@ -156,7 +156,7 @@ To make closing the window quit instead, turn **Stay in the tray** off under **S
 Turn **Start when you sign in** on under **Setup**, and N4TSULINK opens in the system tray each time you sign in to your computer, without its window. It is off by default, and each device has its own switch.
 
 - Your link comes back by itself if you were online when N4TSULINK last ran. If Tailscale or the network is not ready yet, N4TSULINK keeps trying for a few minutes.
-- If there is no tray, or **Stay in the tray** is off, the window opens, so that you can see that N4TSULINK runs.
+- **Stay in the tray** is only about closing the window, so N4TSULINK also starts in the tray when that is off. If there is no tray, the window opens instead.
 - The entry is only for your own account. You also find it in Task Manager under **Startup apps** on Windows, and in the settings for startup applications on Linux. If you turn it off there, the switch in N4TSULINK shows it.
 - Updates keep the entry. If you move the file, open N4TSULINK once from its new place.
 
