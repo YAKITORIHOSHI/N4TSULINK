@@ -1,3 +1,14 @@
+N4TSULINK is in **BETA**: it works, but expect changes and tell us about [problems](https://github.com/YAKITORIHOSHI/N4TSULINK/issues).
+
+**New in 0.2.0**
+
+- **One link reaches all your devices.** An app that has the link of one computer can use your other computers too, as long as they are on the same Tailscale account and N4TSULINK runs on them. The **Devices** page shows which ones are ready.
+- **Project folders.** Choose up to 10 folders under **Folders**, and apps know where to work. Without any, they start in your home folder.
+- **It stays in the system tray** when you close the window, with your link still online. Quit from the tray icon. You can turn this off under **Setup**.
+- **It updates itself.** Version 0.1.0 cannot do that yet, so install this one by hand on each device, once.
+
+**Before you update from 0.1.0:** each device keeps its own permissions, and they now also hold for apps that come through your other devices. If you chose **Allow** somewhere, look at **Permissions** there, or turn the bridge off under **Devices**. If a connected app does not know about your devices yet, disconnect it and connect it again with the same link.
+
 Pick the file for your computer:
 
 | Your computer | Download |

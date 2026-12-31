@@ -1,6 +1,6 @@
 [package]
 name = "n4tsulink"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Give any MCP app a permanent, private URL to this computer"
@@ -15,6 +15,7 @@ eframe = { version = "0.34.3", default-features = false, features = ["accesskit"
 getrandom = "0.4"
 hostname = "0.4"
 process-wrap = { version = "11.1", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group", "propagate-thread-death"] }
+ring = "0.17"
 rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-io", "transport-streamable-http-server"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -22,6 +23,7 @@ serde_json = "1.0"
 subtle = "2.6"
 tokio = { version = "1.53", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [target.'cfg(not(windows))'.dependencies]
 eframe = { version = "0.34.3", default-features = false, features = ["glow", "wayland", "x11"] }
@@ -29,13 +31,18 @@ eframe = { version = "0.34.3", default-features = false, features = ["glow", "wa
 [target.'cfg(windows)'.dependencies]
 base64 = "0.22"
 eframe = { version = "0.34.3", default-features = false, features = ["wgpu_no_default_features"] }
+tray-icon = { version = "0.28", default-features = false }
 wgpu = { version = "29.0.1", default-features = false, features = ["dx12", "vulkan"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["test-util"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
 
 [profile.release]
 lto = "thin"

@@ -76,11 +76,15 @@ pub fn load_secret() -> Result<String> {
     }
 }
 
+pub fn random_hex<const BYTES: usize>() -> Result<String> {
+    let mut bytes = [0; BYTES];
+    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("No random numbers: {error}"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 /// Replaces the secret, so that the old link stops working.
 pub fn new_secret() -> Result<String> {
-    let mut bytes = [0; 32];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("No random numbers: {error}"))?;
-    let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let secret = random_hex::<32>()?;
     let file = settings_file("secret")?;
     save_private(&file, &secret).with_context(|| format!("Could not save {}", file.display()))?;
     Ok(secret)
@@ -99,6 +103,24 @@ pub fn save_private(file: &Path, content: &str) -> std::io::Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(&partial)?.write_all(content.as_bytes())?;
     fs::rename(partial, file)
+}
+
+pub fn load_switch(name: &str) -> bool {
+    settings_file(name).is_ok_and(|file| read_switch(&file))
+}
+
+/// Only a missing setting counts as on, so that a damaged one opens nothing.
+fn read_switch(file: &Path) -> bool {
+    match fs::read_to_string(file) {
+        Ok(text) => text.trim() == "on",
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+pub fn save_switch(name: &str, on: bool) -> Result<()> {
+    let file = settings_file(name)?;
+    save_private(&file, if on { "on" } else { "off" })
+        .with_context(|| format!("Could not save {}", file.display()))
 }
 
 /// What still has to be done before the link can work.
@@ -136,7 +158,7 @@ fn tailscale(arguments: &[&str]) -> Command {
     command
 }
 
-async fn tailscale_json(arguments: &[&str]) -> std::io::Result<Value> {
+pub async fn tailscale_json(arguments: &[&str]) -> std::io::Result<Value> {
     let child = contained(tailscale(arguments)).spawn()?;
     let output = timeout(
         Duration::from_secs(10),
@@ -198,24 +220,24 @@ pub enum State {
 
 pub type Status = Arc<Mutex<State>>;
 
-type Server = StreamableHttpService<Computer, LocalSessionManager>;
+pub type Server = StreamableHttpService<Computer, LocalSessionManager>;
 
-/// Serves apps that know the secret, which they send in the path or as a bearer token.
-fn router(secret: &str, shared: Arc<Shared>) -> Router {
+/// Speaks MCP with whoever has passed the checks in front of it.
+pub fn server(computer: Computer) -> Server {
     let config = StreamableHttpServerConfig::default()
         // Commands are shared by all connections, so sessions would add nothing.
         .with_legacy_session_mode(false)
         .with_json_response(true)
-        // This guards servers without a password. Here every request needs the secret.
+        // This guards servers without checks of their own.
         .disable_allowed_hosts();
-    let server = Server::new(
-        move || Ok(Computer(Arc::clone(&shared))),
-        Arc::default(),
-        config,
-    );
+    Server::new(move || Ok(computer.clone()), Arc::default(), config)
+}
+
+/// Serves apps that know the secret, which they send in the path or as a bearer token.
+pub fn router(secret: &str, shared: Arc<Shared>) -> Router {
     Router::new()
         .fallback(gate)
-        .with_state((Arc::from(secret), server))
+        .with_state((Arc::from(secret), server(Computer::new(shared))))
 }
 
 async fn gate(
@@ -264,8 +286,7 @@ pub async fn run(address: Address, shared: Arc<Shared>, stop: CancellationToken,
         result = serve(&address, &shared, &set) => result,
         () = stop.cancelled() => Ok(()),
     };
-    shared.permissions.refuse_all();
-    shared.stop_all().await;
+    shared.end_own().await;
     set(match result {
         Ok(()) => State::Offline,
         Err(error) => State::Failed(format!("{error:#}")),
@@ -455,7 +476,7 @@ mod tests {
         .await;
         assert_eq!(hello["result"]["serverInfo"]["name"], "n4tsulink");
         let tools = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
         let info = ask(
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
             "name": "computer_info", "arguments": {}}}),
@@ -510,6 +531,19 @@ mod tests {
         let signed_out = json!({"BackendState": "NeedsLogin", "Self": {"DNSName": ""}});
         let signed_out = read_setup(&signed_out, &Value::Null, "me");
         assert!(!signed_out.signed_in && !signed_out.funnel && !signed_out.can_start());
+    }
+
+    #[test]
+    fn a_damaged_switch_counts_as_off() {
+        let folder = std::env::temp_dir().join(format!("n4tsulink-switch-{}", std::process::id()));
+        let file = folder.join("bridge");
+        assert!(read_switch(&file));
+        for (content, on) in [("on", true), ("off", false), ("", false), ("yes", false)] {
+            save_private(&file, content).unwrap();
+            assert_eq!(read_switch(&file), on, "{content}");
+        }
+        assert!(!read_switch(&folder));
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

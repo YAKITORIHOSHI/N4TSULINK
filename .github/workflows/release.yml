@@ -49,24 +49,38 @@ jobs:
         run: |
           mkdir dist | Out-Null
           Copy-Item target/release/n4tsulink.exe dist/N4TSULINK-windows-x64.exe
-      - name: Open the window
+      - name: Open the window, close it to the tray and bring it back
         shell: pwsh
         run: |
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Save-Screen($name) {
+            $size = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size
+            $picture = New-Object System.Drawing.Bitmap $size.Width, $size.Height
+            [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $size)
+            $picture.Save("$pwd/window-$name.png")
+          }
           $app = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru -RedirectStandardError error.txt
           Start-Sleep 10
-          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          $size = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size
-          $picture = New-Object System.Drawing.Bitmap $size.Width, $size.Height
-          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $size)
-          $picture.Save("$pwd/window.png")
+          Save-Screen open
           Get-Content error.txt
           if ($app.HasExited) { throw "The app closed with exit code $($app.ExitCode)" }
+          $app.Refresh()
+          $app.CloseMainWindow()
+          Start-Sleep 4
+          Save-Screen tray
+          if ($app.HasExited) { throw "Closing the window ended the app" }
+          $second = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru
+          if (-not $second.WaitForExit(10000)) { throw "A second copy stayed open" }
+          Start-Sleep 4
+          Save-Screen back
+          $app.Refresh()
+          if ($app.MainWindowHandle -eq 0) { throw "The window did not come back" }
           Stop-Process $app
       - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: window
-          path: window.png
+          path: window-*.png
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -92,4 +106,4 @@ jobs:
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
           test "$GITHUB_REF_NAME" = "v$version"
           (cd dist && sha256sum -- * > SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" dist/* --title "N4TSULINK $version" --notes-file packaging/release-notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --latest --title "N4TSULINK $version BETA" --notes-file packaging/release-notes.md

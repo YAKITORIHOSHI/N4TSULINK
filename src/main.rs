@@ -1,11 +1,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod bridge;
+mod folders;
 mod guides;
 mod link;
 mod permissions;
+mod session;
 mod theme;
 mod tools;
+mod tray;
+mod update;
 
 use std::{
     process::ExitCode,
@@ -18,6 +23,8 @@ use rmcp::{ServiceExt as _, transport::stdio};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
+use bridge::{Bridge, Door};
+use folders::Folders;
 use link::{Address, State};
 use permissions::{Kind, Rule, Rules};
 use tools::{Computer, Shared};
@@ -26,12 +33,18 @@ const HELP: &str = "N4TSULINK gives any MCP app a permanent, private URL to this
 
 Usage: n4tsulink [COMMAND]
 
-  (no command)  Open the window
+  (no command)  Open the window, or show the one that is open already
   serve         Go online without a window, until you press Ctrl+C
   stdio         Serve one app on this computer, which starts this command itself
   permit        Show what apps may do
   permit read|change|run allow|ask|block
                 Change it. Without a window, ask refuses, because nobody can answer
+  folders       Show the project folders, where apps should work
+  folders add|remove FOLDER
+                Change the list. Work starts in the first one, or at home without any
+  devices       Show your other devices, and which of them apps can use through this one
+  bridge on|off Let your devices reach each other through this computer, or not
+  update        Install the newest version now
   --version     Show the version
   --help        Show this text";
 
@@ -46,6 +59,8 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    // An update may replace the file while this program runs.
+    update::executable();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match arguments
         .iter()
@@ -53,15 +68,50 @@ fn run() -> Result<()> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] => app::open(Runtime::new()?),
+        [] => session::run(Runtime::new()?, &[]),
+        // How N4TSULINK starts itself after an update.
+        ["resume", words @ ..] => session::run(Runtime::new()?, words),
+        ["update"] => Runtime::new()?.block_on(update_now()),
         ["serve"] => Runtime::new()?.block_on(serve()),
         ["stdio"] => Runtime::new()?.block_on(async {
-            let shared = Arc::new(Shared::new(Rules::load(), false));
-            let service = Computer(Arc::clone(&shared)).serve(stdio()).await?;
+            let shared = Arc::new(Shared::load(false));
+            let service = Computer::new(Arc::clone(&shared)).serve(stdio()).await?;
             service.waiting().await?;
-            shared.stop_all().await;
+            shared.end_own().await;
             Ok(())
         }),
+        ["devices"] => {
+            let bridge = Arc::new(Bridge::new(link::load_switch(bridge::SETTING)));
+            println!(
+                "{}",
+                Runtime::new()?
+                    .block_on(bridge.list(&Folders::load()))
+                    .trim_end()
+            );
+            Ok(())
+        }
+        ["folders"] => {
+            for (folder, there) in Runtime::new()?.block_on(Folders::load().found()) {
+                println!("{folder}{}", if there { "" } else { "  (not there now)" });
+            }
+            Ok(())
+        }
+        ["folders", change @ ("add" | "remove"), folder] => {
+            let folder = std::path::absolute(folder)?;
+            let folders = Folders::load();
+            if *change == "add" {
+                folders.add(folder)?;
+            } else {
+                folders.remove(&folder)?;
+            }
+            println!("Restart N4TSULINK to use the new list.");
+            Ok(())
+        }
+        ["bridge", choice @ ("on" | "off")] => {
+            link::save_switch(bridge::SETTING, *choice == "on")?;
+            println!("The bridge is {choice}. Restart N4TSULINK to use it.");
+            Ok(())
+        }
         ["permit"] => {
             for kind in Kind::ALL {
                 println!("{:<7} {:?}", kind.word(), Rules::load().get(kind));
@@ -92,6 +142,37 @@ fn run() -> Result<()> {
     }
 }
 
+/// What to tell the user about an update without a window.
+fn news(state: update::State) -> String {
+    use update::State::*;
+    match state {
+        Idle | Checking | Newest | Downloading(..) => String::new(),
+        Installed(version) => format!(
+            "Version {version} is installed. It runs the next time that you start N4TSULINK."
+        ),
+        NeedsPassword(version) => format!(
+            "Version {version} is there. To install it: {}",
+            update::BY_COMMAND
+        ),
+        ByHand(version, reason) => format!(
+            "Version {version} is there. {reason} Get it here:\n  {}",
+            update::RELEASES_PAGE
+        ),
+        Failed(error) => format!("Could not update. {error}"),
+    }
+}
+
+async fn update_now() -> Result<()> {
+    let updates = update::Updates::load();
+    updates.update().await;
+    match updates.state() {
+        update::State::Newest => println!("{} is the newest version.", update::VERSION),
+        state @ update::State::Failed(_) => bail!("{}", news(state)),
+        state => println!("{}", news(state)),
+    }
+    Ok(())
+}
+
 async fn serve() -> Result<()> {
     let setup = link::check_setup().await;
     if !setup.can_start() {
@@ -117,18 +198,28 @@ async fn serve() -> Result<()> {
             );
         }
     }
-    let shared = Arc::new(Shared::new(rules, true));
+    let shared = Arc::new(Shared::load(true));
+    let bridge = Arc::clone(&shared.bridge);
     let status = Arc::new(Mutex::new(State::Starting("Starting")));
     let stop = CancellationToken::new();
+    let updates = Arc::new(update::Updates::load());
+    let updating = Arc::clone(&updates);
+    tokio::spawn(async move { updating.keep_current().await });
+    let door = tokio::spawn(bridge::keep_open(Arc::clone(&shared), stop.clone()));
     let mut online = tokio::spawn(link::run(
         address.clone(),
         shared,
         stop.clone(),
         Arc::clone(&status),
     ));
-    let mut said = String::new();
+    let mut said = [const { String::new() }; 3];
     loop {
-        let message = match &*status.lock().unwrap() {
+        let of_bridge = match bridge.door() {
+            Door::Closed => String::new(),
+            Door::Open => "Bridge: your other devices reach this computer, and your link reaches them.\n  To stop that: n4tsulink bridge off".into(),
+            Door::Stuck(reason) => format!("Bridge: {reason}"),
+        };
+        let of_link = match &*status.lock().unwrap() {
             State::Offline => String::new(),
             State::Starting(doing) => format!("{doing} ..."),
             State::NeedsApproval(page) => {
@@ -140,14 +231,22 @@ async fn serve() -> Result<()> {
             ),
             State::Failed(error) => return Err(anyhow!("{error}")),
         };
-        if message != said {
-            println!("{message}");
-            said = message;
+        let of_update = match updates.state() {
+            // It tries again by itself.
+            update::State::Failed(_) => String::new(),
+            state => news(state),
+        };
+        let messages = [of_bridge, of_link, of_update];
+        for (message, said) in messages.into_iter().zip(&mut said) {
+            if message != *said {
+                println!("{message}");
+                *said = message;
+            }
         }
         tokio::select! {
             () = asked_to_stop() => {
                 stop.cancel();
-                online.await?;
+                let _ = tokio::join!(online, door);
                 return Ok(());
             }
             _ = &mut online => {}

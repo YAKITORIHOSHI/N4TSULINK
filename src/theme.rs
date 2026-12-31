@@ -71,10 +71,22 @@ pub fn button(ui: &mut Ui, label: &str, main: bool) -> Response {
 }
 
 pub fn pill(ui: &mut Ui, label: &str, fill: Color32, ink: Color32, least: Vec2) -> Response {
+    padded(ui, label, fill, ink, least, 32.0)
+}
+
+/// A pill with this much room beside its label.
+pub fn padded(
+    ui: &mut Ui,
+    label: &str,
+    fill: Color32,
+    ink: Color32,
+    least: Vec2,
+    room: f32,
+) -> Response {
     let text = ui
         .painter()
         .layout_no_wrap(label.into(), FontId::new(13.0, bold()), ink);
-    let size = (text.size() + vec2(32.0, 14.0)).max(least);
+    let size = (text.size() + vec2(room, 14.0)).max(least);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));

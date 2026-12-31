@@ -62,7 +62,7 @@ pub fn guides(address: &Address, executable: &str) -> Vec<Guide> {
         Guide {
             name: "Claude Code",
             mark: "CC",
-            about: "Adds this computer to every project.",
+            about: "Adds your devices to every project.",
             steps: vec![
                 "Run this command in a terminal.".into(),
                 "Start Claude Code and type /mcp to see the connection.".into(),
@@ -95,7 +95,7 @@ pub fn guides(address: &Address, executable: &str) -> Vec<Guide> {
         Guide {
             name: "Gemini CLI",
             mark: "Ge",
-            about: "Adds this computer to every project.",
+            about: "Adds your devices to every project.",
             steps: vec![
                 home(
                     "Open ~/.gemini/settings.json in a text editor.",

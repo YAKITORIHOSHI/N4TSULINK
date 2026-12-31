@@ -10,7 +10,10 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::oneshot, time::timeout};
 
-use crate::link::{save_private, settings_file};
+use crate::{
+    bridge::Visitor,
+    link::{save_private, settings_file},
+};
 
 /// Leaves time to run the command before the app gives up on its call.
 const ANSWER_TIME: Duration = Duration::from_secs(45);
@@ -93,17 +96,20 @@ impl Rules {
     }
 }
 
-struct Question {
-    id: u64,
-    kind: Kind,
+/// A question for the user.
+#[derive(Clone)]
+pub struct Question {
+    pub id: u64,
+    pub kind: Kind,
     /// Everything the app wants to do, with nothing left out.
-    text: String,
-    answer: oneshot::Sender<bool>,
+    pub text: String,
+    /// The device it comes from, if not from this computer's own link.
+    pub from: Option<Visitor>,
 }
 
 #[derive(Default)]
 struct Questions {
-    waiting: VecDeque<Question>,
+    waiting: VecDeque<(Question, oneshot::Sender<bool>)>,
     last_id: u64,
 }
 
@@ -141,32 +147,36 @@ impl Permissions {
     }
 
     /// The question that has waited longest, and how many wait behind it.
-    pub fn next(&self) -> Option<(u64, Kind, String, usize)> {
-        let mut questions = self.questions.lock().unwrap();
+    pub fn next(&self) -> Option<(Question, usize)> {
+        let waiting = &mut self.questions.lock().unwrap().waiting;
         // The app may have given up on some.
-        let still_asking = |question: &Question| !question.answer.is_closed();
-        questions.waiting.retain(still_asking);
-        let first = questions.waiting.front()?;
-        let behind = questions.waiting.len() - 1;
-        Some((first.id, first.kind, first.text.clone(), behind))
+        waiting.retain(|(_, answer)| !answer.is_closed());
+        let (first, _) = waiting.front()?;
+        Some((first.clone(), waiting.len() - 1))
     }
 
     pub fn answer(&self, id: u64, allowed: bool) {
         let waiting = &mut self.questions.lock().unwrap().waiting;
-        if let Some(index) = waiting.iter().position(|question| question.id == id)
-            && let Some(question) = waiting.remove(index)
+        if let Some(index) = waiting.iter().position(|(question, _)| question.id == id)
+            && let Some((_, answer)) = waiting.remove(index)
         {
-            let _ = question.answer.send(allowed);
+            let _ = answer.send(allowed);
         }
     }
 
-    /// Refuses everything that still waits, for when the user goes offline.
-    pub fn refuse_all(&self) {
-        self.questions.lock().unwrap().waiting.clear();
+    /// Refuses what still waits and came in one way, for when that way closes.
+    pub fn refuse(&self, gone: impl Fn(Option<&Visitor>) -> bool) {
+        let waiting = &mut self.questions.lock().unwrap().waiting;
+        waiting.retain(|(question, _)| !gone(question.from.as_ref()));
     }
 
     /// Returns once the user's rules or the user's own answer allow this.
-    pub async fn check(&self, kind: Kind, text: &str) -> Result<(), String> {
+    pub async fn check(
+        &self,
+        kind: Kind,
+        text: &str,
+        from: Option<&Visitor>,
+    ) -> Result<(), String> {
         let name = kind.name();
         match self.rules().get(kind) {
             Rule::Allow => return Ok(()),
@@ -187,13 +197,13 @@ impl Permissions {
         {
             let mut questions = self.questions.lock().unwrap();
             questions.last_id += 1;
-            let id = questions.last_id;
-            questions.waiting.push_back(Question {
-                id,
+            let question = Question {
+                id: questions.last_id,
                 kind,
                 text: visible(text),
-                answer,
-            });
+                from: from.cloned(),
+            };
+            questions.waiting.push_back((question, answer));
         }
         alert();
         match timeout(ANSWER_TIME, answered).await {
@@ -236,7 +246,7 @@ mod tests {
 
     use super::*;
 
-    async fn asked(permissions: &Permissions) -> (u64, Kind, String, usize) {
+    async fn asked(permissions: &Permissions) -> (Question, usize) {
         loop {
             if let Some(question) = permissions.next() {
                 return question;
@@ -251,12 +261,13 @@ mod tests {
         permissions.ask_with(|| {});
         for allowed in [true, false] {
             let app = Arc::clone(&permissions);
-            let call = tokio::spawn(async move { app.check(Kind::Run, "rm\u{202e} x").await });
-            let (id, kind, text, behind) = asked(&permissions).await;
-            assert_eq!((kind, behind), (Kind::Run, 0));
-            assert_eq!(text, "rm\\u{202e} x");
+            let call =
+                tokio::spawn(async move { app.check(Kind::Run, "rm\u{202e} x", None).await });
+            let (question, behind) = asked(&permissions).await;
+            assert_eq!((question.kind, behind), (Kind::Run, 0));
+            assert_eq!(question.text, "rm\\u{202e} x");
             assert!(!call.is_finished());
-            permissions.answer(id, allowed);
+            permissions.answer(question.id, allowed);
             assert_eq!(call.await.unwrap().is_ok(), allowed);
         }
         assert!(permissions.next().is_none());
@@ -267,9 +278,11 @@ mod tests {
         let permissions = Arc::new(Permissions::default());
         permissions.ask_with(|| {});
         let app = Arc::clone(&permissions);
-        let call = tokio::spawn(async move { app.check(Kind::Change, "file").await });
+        let call = tokio::spawn(async move { app.check(Kind::Change, "file", None).await });
         asked(&permissions).await;
-        permissions.refuse_all();
+        permissions.refuse(|from| from.is_some());
+        assert!(permissions.next().is_some());
+        permissions.refuse(|from| from.is_none());
         assert!(call.await.unwrap().is_err());
     }
 
@@ -277,7 +290,7 @@ mod tests {
     async fn silence_is_a_refusal() {
         let permissions = Permissions::default();
         permissions.ask_with(|| {});
-        assert!(permissions.check(Kind::Run, "x").await.is_err());
+        assert!(permissions.check(Kind::Run, "x", None).await.is_err());
         assert!(permissions.next().is_none());
     }
 
@@ -287,10 +300,13 @@ mod tests {
         rules.set(Kind::Read, Rule::Allow);
         rules.set(Kind::Change, Rule::Block);
         let permissions = Permissions::new(rules);
-        assert!(permissions.check(Kind::Read, "x").await.is_ok());
-        let blocked = permissions.check(Kind::Change, "x").await.unwrap_err();
+        assert!(permissions.check(Kind::Read, "x", None).await.is_ok());
+        let blocked = permissions
+            .check(Kind::Change, "x", None)
+            .await
+            .unwrap_err();
         assert!(blocked.contains("blocked"));
-        let nobody = permissions.check(Kind::Run, "x").await.unwrap_err();
+        let nobody = permissions.check(Kind::Run, "x", None).await.unwrap_err();
         assert!(nobody.contains("n4tsulink permit run allow"));
     }
 

@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     io::Read as _,
-    path::{Path, PathBuf},
+    path::Path,
     process::{ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
@@ -16,15 +16,17 @@ use std::{
 use process_wrap::tokio::*;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
-    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
     model::{
-        CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        JsonObject, ServerCapabilities, ServerConfig,
     },
     schemars,
     service::RequestContext,
     tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
     process::{ChildStdin, Command},
@@ -34,7 +36,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    link::settings_file,
+    bridge::{Bridge, Visitor},
+    folders::{Folders, home},
+    link::{load_switch, random_hex, settings_file},
     permissions::{Kind, Permissions, Rules},
 };
 
@@ -49,30 +53,72 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 type Reply = Result<String, String>;
 
+/// Where a call came from or went to, if another device takes part.
+pub enum Via {
+    From(String),
+    On(String),
+}
+
 pub struct Activity {
     pub at: Instant,
-    pub tool: &'static str,
+    pub tool: String,
     pub detail: String,
     pub refused: bool,
+    pub via: Option<Via>,
 }
 
 /// State shared by every connection, because some apps connect again for each call.
 #[derive(Default)]
 pub struct Shared {
     pub permissions: Permissions,
+    pub bridge: Arc<Bridge>,
+    pub folders: Folders,
     pub activity: Mutex<VecDeque<Activity>>,
     /// Print each call, for use without a window.
     echo: bool,
     commands: Mutex<BTreeMap<u64, Arc<Running>>>,
     next_id: AtomicU64,
+    /// Calls under way, and when the last one ended.
+    calls: Mutex<(usize, Option<Instant>)>,
+}
+
+/// Counts a call for as long as it takes, however it ends.
+struct Call<'a>(&'a Shared);
+
+impl<'a> Call<'a> {
+    fn new(shared: &'a Shared) -> Self {
+        shared.calls.lock().unwrap().0 += 1;
+        Self(shared)
+    }
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        let mut calls = self.0.calls.lock().unwrap();
+        *calls = (calls.0 - 1, Some(Instant::now()));
+    }
 }
 
 impl Shared {
+    /// With everything as the user has set it.
+    pub fn load(echo: bool) -> Self {
+        let bridge = load_switch(crate::bridge::SETTING);
+        Self::new(Rules::load(), Folders::load(), bridge, echo)
+    }
+
     /// `echo` prints each call, for use without a window.
-    pub fn new(rules: Rules, echo: bool) -> Self {
+    pub fn new(rules: Rules, folders: Folders, bridge: bool, echo: bool) -> Self {
+        // Each device counts from somewhere else, so that an app that names the wrong one does not
+        // reach another command there.
+        let first = random_hex::<2>()
+            .ok()
+            .and_then(|hex| u64::from_str_radix(&hex, 16).ok());
         Self {
             permissions: Permissions::new(rules),
+            folders,
+            bridge: Arc::new(Bridge::new(bridge)),
             echo,
+            next_id: AtomicU64::new(first.unwrap_or_default()),
             ..Self::default()
         }
     }
@@ -83,32 +129,31 @@ impl Shared {
         for kind in Kind::ALL {
             rules.set(kind, crate::permissions::Rule::Allow);
         }
-        Self::new(rules, false)
+        Self::new(rules, Folders::default(), true, false)
     }
 
-    /// Checks the user's permission, and lists the call under Activity either way.
-    /// `request` is what the user gets to see when asked.
-    async fn permit(
-        &self,
-        tool: &'static str,
-        kind: Kind,
-        detail: &str,
-        request: &str,
-    ) -> Result<(), String> {
-        let answer = self.permissions.check(kind, request).await;
-        self.log(tool, detail, answer.is_err());
-        answer
+    /// How long no app has used this computer. None while a call or a command runs.
+    pub fn idle(&self) -> Option<Duration> {
+        let running = |command: &Arc<Running>| command.exit.borrow().is_none();
+        if self.commands.lock().unwrap().values().any(running) {
+            return None;
+        }
+        match *self.calls.lock().unwrap() {
+            (0, last) => Some(last.map_or(Duration::MAX, |last| last.elapsed())),
+            _ => None,
+        }
     }
 
-    fn record(&self, tool: &'static str, detail: &str) {
-        self.log(tool, detail, false);
-    }
-
-    fn log(&self, tool: &'static str, detail: &str, refused: bool) {
+    fn log(&self, tool: &str, detail: &str, refused: bool, via: Option<Via>) {
         if self.echo {
             let refused = if refused { "refused  " } else { "" };
+            let via = match &via {
+                Some(Via::From(device)) => format!(" from {device}"),
+                Some(Via::On(device)) => format!(" on {device}"),
+                None => String::new(),
+            };
             eprintln!(
-                "{refused}{tool}  {}",
+                "{refused}{tool}{via}  {}",
                 detail.lines().next().unwrap_or_default()
             );
         }
@@ -116,22 +161,30 @@ impl Shared {
         activity.truncate(99);
         activity.push_front(Activity {
             at: Instant::now(),
-            tool,
+            tool: tool.to_owned(),
             detail: detail.to_owned(),
             refused,
+            via,
         });
     }
 
     fn command(&self, id: u64) -> Result<Arc<Running>, String> {
         let commands = self.commands.lock().unwrap();
         commands.get(&id).cloned().ok_or_else(|| {
-            format!("There is no command {id}. It may have finished already; see list_commands.")
+            format!("There is no command {id} here. It may have finished already, or run on another device; see list_commands.")
         })
     }
 
-    /// Ends every command that apps started here.
-    pub async fn stop_all(&self) {
-        let commands = std::mem::take(&mut *self.commands.lock().unwrap());
+    /// Ends the questions and commands of apps that came in one way: from a device, or, for
+    /// `None`, through this computer's own link.
+    pub async fn end(&self, gone: impl Fn(Option<&Visitor>) -> bool) {
+        self.permissions.refuse(&gone);
+        let commands: BTreeMap<_, _> = {
+            let mut commands = self.commands.lock().unwrap();
+            commands
+                .extract_if(.., |_, command| gone(command.from.as_ref()))
+                .collect()
+        };
         for command in commands.values() {
             command.stop.cancel();
         }
@@ -139,10 +192,16 @@ impl Shared {
             command.finished(Duration::from_secs(3)).await;
         }
     }
+
+    /// Ends what the apps of this computer's own link do, here and on other devices.
+    pub async fn end_own(&self) {
+        tokio::join!(self.end(|from| from.is_none()), self.bridge.leave());
+    }
 }
 
 struct Running {
     text: String,
+    from: Option<Visitor>,
     started: Instant,
     output: Mutex<Output>,
     exit: watch::Sender<Option<String>>,
@@ -248,27 +307,13 @@ fn shell_command(text: &str) -> Command {
     command
 }
 
-fn describe(status: std::io::Result<ExitStatus>) -> String {
+fn ending(status: std::io::Result<ExitStatus>) -> String {
     match status {
         Ok(status) => match status.code() {
             Some(code) => format!("Exit code {code}"),
             None => format!("Ended by {status}"),
         },
         Err(error) => format!("Lost track of the command: {error}"),
-    }
-}
-
-fn home() -> PathBuf {
-    directories::BaseDirs::new().map_or_else(|| PathBuf::from("."), |dirs| dirs.home_dir().into())
-}
-
-/// Accepts `~` and paths relative to the home folder.
-fn resolve(path: &str) -> PathBuf {
-    match path.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
-            home().join(rest.trim_start_matches(['/', '\\']))
-        }
-        _ => home().join(path),
     }
 }
 
@@ -314,7 +359,7 @@ fn failure(path: &Path) -> impl Fn(std::io::Error) -> String {
 struct RunCommand {
     /// The command, written for the shell that computer_info reports.
     command: String,
-    /// Folder to run it in. The home folder when left out.
+    /// Folder to run it in. Left out, it is the first project folder that computer_info lists, or the home folder if there is none.
     folder: Option<String>,
     /// Seconds to wait for it to finish, up to 50. The default is 20.
     wait_seconds: Option<u64>,
@@ -347,7 +392,7 @@ struct CommandId {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ReadFile {
-    /// Absolute path, or a path inside the home folder.
+    /// Absolute path, or one that begins in the first project folder that computer_info lists.
     path: String,
     /// First line to read, counted from 1.
     first_line: Option<usize>,
@@ -357,7 +402,7 @@ struct ReadFile {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct WriteFile {
-    /// Absolute path, or a path inside the home folder.
+    /// Absolute path, or one that begins in the first project folder that computer_info lists.
     path: String,
     /// The complete new content.
     content: String,
@@ -365,7 +410,7 @@ struct WriteFile {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct EditFile {
-    /// Absolute path, or a path inside the home folder.
+    /// Absolute path, or one that begins in the first project folder that computer_info lists.
     path: String,
     /// The exact text to replace. It must occur once, unless replace_all is set.
     old_text: String,
@@ -378,17 +423,107 @@ struct EditFile {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ListFolder {
-    /// Absolute path, or a path inside the home folder.
+    /// Absolute path, or one that begins in the first project folder that computer_info lists.
     path: String,
 }
 
 #[derive(Clone)]
-pub struct Computer(pub Arc<Shared>);
+pub struct Computer {
+    shared: Arc<Shared>,
+    /// The device that passes the calls on, or none for this computer's own link.
+    from: Option<Visitor>,
+}
+
+impl Computer {
+    pub fn new(shared: Arc<Shared>) -> Self {
+        Self { shared, from: None }
+    }
+
+    pub fn visited_by(shared: Arc<Shared>, visitor: Visitor) -> Self {
+        let from = Some(visitor);
+        Self { shared, from }
+    }
+
+    /// Checks the user's permission, and lists the call under Activity either way.
+    /// `request` is what the user gets to see when asked.
+    async fn permit(
+        &self,
+        tool: &str,
+        kind: Kind,
+        detail: &str,
+        request: &str,
+    ) -> Result<(), String> {
+        let permissions = &self.shared.permissions;
+        let answer = permissions.check(kind, request, self.from.as_ref()).await;
+        self.log(tool, detail, answer.is_err());
+        answer
+    }
+
+    fn record(&self, tool: &str, detail: &str) {
+        self.log(tool, detail, false);
+    }
+
+    fn log(&self, tool: &str, detail: &str, refused: bool) {
+        let device = self.from.as_ref().map(|from| from.device.clone());
+        self.shared
+            .log(tool, detail, refused, device.map(Via::From));
+    }
+
+    /// Runs a tool on the device that the app named, or returns none if that is this computer.
+    async fn elsewhere(
+        &self,
+        name: &str,
+        tool: &str,
+        arguments: &JsonObject,
+    ) -> Result<Option<CallToolResult>, ErrorData> {
+        let bridge = &self.shared.bridge;
+        let problem = |text: String| Some(CallToolResult::error(vec![ContentBlock::text(text)]));
+        let (own, device) = match bridge.find(name).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(None),
+            Err(reason) => return Ok(problem(reason)),
+        };
+        let detail = ["command", "path", "text"]
+            .iter()
+            .find_map(|key| arguments.get(*key)?.as_str())
+            .unwrap_or_default();
+        let via = Via::On(device.name.clone());
+        self.shared.log(tool, detail, false, Some(via));
+        let result = bridge.call(own, &device, tool, arguments.clone()).await?;
+        Ok(result.map_or_else(problem, Some))
+    }
+}
+
+/// The tools, each with a way to choose the device.
+fn tools() -> ToolRouter<Computer> {
+    let mut router = Computer::tool_router();
+    for (name, route) in &mut router.map {
+        if name == "list_devices" {
+            continue;
+        }
+        let schema = Arc::make_mut(&mut route.attr.input_schema);
+        let properties = schema.entry("properties").or_insert_with(|| json!({}));
+        properties["device"] = json!({
+            "type": "string",
+            "description": "Which of the user's devices to use, by its name in list_devices. Leave it out to use the computer that this link belongs to."
+        });
+    }
+    router
+}
 
 #[tool_router]
 impl Computer {
     #[tool(
-        description = "Get this computer's name, operating system, processor type, shell and home folder. Call this first, so that commands fit the system.",
+        description = "List the user's devices that this link reaches, and which of them can be used now. Every other tool takes one of these names as its device.",
+        annotations(title = "List devices", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn list_devices(&self) -> String {
+        self.record("list_devices", "");
+        self.shared.bridge.list(&self.shared.folders).await
+    }
+
+    #[tool(
+        description = "Get this computer's name, operating system, processor type and shell, and the project folders that the user wants you to work in. Call this first.",
         annotations(
             title = "Computer info",
             read_only_hint = true,
@@ -396,21 +531,32 @@ impl Computer {
         )
     )]
     async fn computer_info(&self) -> String {
-        self.0.record("computer_info", "");
-        let system = fs::read_to_string("/etc/os-release")
-            .ok()
-            .and_then(|text| {
-                let name = text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="))?;
-                Some(name.trim_matches('"').to_owned())
-            })
-            .unwrap_or_else(|| std::env::consts::OS.into());
-        format!(
-            "Name: {}\nSystem: {system}\nProcessor: {}\nShell: {}\nHome folder: {}",
+        self.record("computer_info", "");
+        let mut info = format!(
+            "Name: {}\nSystem: {}\nProcessor: {}\nShell: {}\nHome folder: {}\nProject folders:",
             computer_name(),
+            system_name(),
             std::env::consts::ARCH,
             shell(),
             home().display()
-        )
+        );
+        let found = self.shared.folders.found().await;
+        for (index, (folder, there)) in found.iter().enumerate() {
+            let start = match index {
+                0 => ", where commands and relative paths start",
+                _ => "",
+            };
+            let missing = if *there {
+                ""
+            } else {
+                ", which is not there now"
+            };
+            info.push_str(&format!("\n- {folder}{start}{missing}"));
+        }
+        if found.is_empty() {
+            info.push_str(" none chosen, so work starts in the home folder");
+        }
+        info
     }
 
     #[tool(
@@ -424,11 +570,13 @@ impl Computer {
     )]
     async fn run_command(&self, Parameters(request): Parameters<RunCommand>) -> Reply {
         let asked = Instant::now();
-        let folder = resolve(request.folder.as_deref().unwrap_or_default());
+        let folder = self
+            .shared
+            .folders
+            .resolve(request.folder.as_deref().unwrap_or_default())?;
         // The folder comes first, so that a command cannot end with a false one.
         let question = format!("In {}:\n\n{}", shown(&folder), request.command);
-        self.0
-            .permit("run_command", Kind::Run, &request.command, &question)
+        self.permit("run_command", Kind::Run, &request.command, &question)
             .await?;
         if !folder.is_dir() {
             return Err(format!("{} is not a folder", folder.display()));
@@ -448,6 +596,7 @@ impl Computer {
             .map_err(|error| format!("Could not start {}: {error}", shell()))?;
         let running = Arc::new(Running {
             text: request.command,
+            from: self.from.clone(),
             started: Instant::now(),
             output: Mutex::default(),
             exit: watch::channel(None).0,
@@ -458,8 +607,8 @@ impl Computer {
         let stderr = child.stderr().take().expect("stderr is piped");
         let stdout = tokio::spawn(collect(stdout, Arc::clone(&running)));
         let stderr = tokio::spawn(collect(stderr, Arc::clone(&running)));
-        let id = self.0.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        self.0
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.shared
             .commands
             .lock()
             .unwrap()
@@ -478,7 +627,7 @@ impl Computer {
                 let _ = tokio::join!(stdout, stderr);
             })
             .await;
-            watched.exit.send_replace(Some(describe(status)));
+            watched.exit.send_replace(Some(ending(status)));
         });
         // Waiting for the user counts too, or the app could give up on the call.
         let left = LONGEST_WAIT.saturating_sub(asked.elapsed().as_secs());
@@ -491,8 +640,8 @@ impl Computer {
         annotations(title = "Read output", read_only_hint = true, open_world_hint = false)
     )]
     async fn read_output(&self, Parameters(request): Parameters<ReadOutput>) -> Reply {
-        let running = self.0.command(request.id)?;
-        self.0.record("read_output", &running.text);
+        let running = self.shared.command(request.id)?;
+        self.record("read_output", &running.text);
         Ok(self
             .report(request.id, &running, request.wait_seconds.unwrap_or(10))
             .await)
@@ -508,10 +657,9 @@ impl Computer {
         )
     )]
     async fn send_input(&self, Parameters(request): Parameters<SendInput>) -> Reply {
-        let running = self.0.command(request.id)?;
+        let running = self.shared.command(request.id)?;
         let question = format!("Type into {}:\n\n{}", running.text, request.text);
-        self.0
-            .permit("send_input", Kind::Run, &request.text, &question)
+        self.permit("send_input", Kind::Run, &request.text, &question)
             .await?;
         {
             let mut stdin = running.stdin.lock().await;
@@ -540,8 +688,8 @@ impl Computer {
         )
     )]
     async fn stop_command(&self, Parameters(request): Parameters<CommandId>) -> Reply {
-        let running = self.0.command(request.id)?;
-        self.0.record("stop_command", &running.text);
+        let running = self.shared.command(request.id)?;
+        self.record("stop_command", &running.text);
         running.stop.cancel();
         Ok(self.report(request.id, &running, 5).await)
     }
@@ -555,8 +703,8 @@ impl Computer {
         )
     )]
     async fn list_commands(&self) -> String {
-        self.0.record("list_commands", "");
-        let commands = self.0.commands.lock().unwrap();
+        self.record("list_commands", "");
+        let commands = self.shared.commands.lock().unwrap();
         if commands.is_empty() {
             return "No commands are running.".into();
         }
@@ -574,9 +722,8 @@ impl Computer {
         annotations(title = "Read file", read_only_hint = true, open_world_hint = false)
     )]
     async fn read_file(&self, Parameters(request): Parameters<ReadFile>) -> Reply {
-        let path = resolve(&request.path);
-        self.0
-            .permit("read_file", Kind::Read, &request.path, &shown(&path))
+        let path = self.shared.folders.resolve(&request.path)?;
+        self.permit("read_file", Kind::Read, &request.path, &shown(&path))
             .await?;
         let file = fs::File::open(&path).map_err(failure(&path))?;
         let size = file.metadata().map_err(failure(&path))?.len();
@@ -624,11 +771,10 @@ impl Computer {
         )
     )]
     async fn write_file(&self, Parameters(request): Parameters<WriteFile>) -> Reply {
-        let path = resolve(&request.path);
+        let path = self.shared.folders.resolve(&request.path)?;
         let exists = if path.exists() { "Replace" } else { "Create" };
         let question = format!("{exists} {} with:\n\n{}", shown(&path), request.content);
-        self.0
-            .permit("write_file", Kind::Change, &request.path, &question)
+        self.permit("write_file", Kind::Change, &request.path, &question)
             .await?;
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder).map_err(failure(folder))?;
@@ -652,7 +798,7 @@ impl Computer {
         )
     )]
     async fn edit_file(&self, Parameters(request): Parameters<EditFile>) -> Reply {
-        let path = resolve(&request.path);
+        let path = self.shared.folders.resolve(&request.path)?;
         let every = if request.replace_all {
             " everywhere"
         } else {
@@ -664,8 +810,7 @@ impl Computer {
             request.old_text,
             request.new_text
         );
-        self.0
-            .permit("edit_file", Kind::Change, &request.path, &question)
+        self.permit("edit_file", Kind::Change, &request.path, &question)
             .await?;
         keep_own_settings(&path)?;
         let text = fs::read_to_string(&path).map_err(failure(&path))?;
@@ -684,10 +829,9 @@ impl Computer {
         annotations(title = "List folder", read_only_hint = true, open_world_hint = false)
     )]
     async fn list_folder(&self, Parameters(request): Parameters<ListFolder>) -> Reply {
-        let path = resolve(&request.path);
+        let path = self.shared.folders.resolve(&request.path)?;
         let question = format!("List the folder {}", shown(&path));
-        self.0
-            .permit("list_folder", Kind::Read, &request.path, &question)
+        self.permit("list_folder", Kind::Read, &request.path, &question)
             .await?;
         let mut entries: Vec<String> = fs::read_dir(&path)
             .map_err(failure(&path))?
@@ -716,8 +860,11 @@ impl Computer {
         let output = running.output.lock().unwrap().take(exit.is_some());
         let state = match exit {
             Some(exit) => {
-                self.0.commands.lock().unwrap().remove(&id);
+                self.shared.commands.lock().unwrap().remove(&id);
                 exit
+            }
+            None if self.from.is_some() => {
+                format!("Still running, id {id}. Name this device again to use the id")
             }
             None => format!("Still running, id {id}"),
         };
@@ -725,7 +872,7 @@ impl Computer {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = tools())]
 impl ServerHandler for Computer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -734,24 +881,62 @@ impl ServerHandler for Computer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(format!(
-                "These tools act on {}, a real computer that belongs to the user. Call computer_info first. The user may be asked to approve a call, so it can take a while. If a call is refused, respect that and tell the user.",
-                computer_name()
+                "These tools act on {}, a real computer that belongs to the user. Call computer_info first. {} They also reach the user's other devices: list_devices shows them with their own project folders, and every tool takes a device. The user may be asked to approve a call, on the device it is for, so it can take a while. If a call is refused, respect that and tell the user.",
+                computer_name(),
+                self.shared.folders.guidance()
             ))
     }
 
     /// Ends a call that the app gave up on, so that the user is not asked about it any more.
     async fn call_tool(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let _call = Call::new(&self.shared);
         let given_up = context.ct.clone();
-        let router = Self::tool_router();
+        let call = async {
+            let arguments = request.arguments.get_or_insert_default();
+            let device = arguments.remove("device").unwrap_or_default();
+            // A device that passed calls on could do so in circles.
+            if self.from.is_some() && (!device.is_null() || request.name == "list_devices") {
+                let reason = "A device does not pass calls on to other devices.";
+                return Err(ErrorData::invalid_params(reason, None));
+            }
+            match &device {
+                Value::Null => {}
+                Value::String(name) => {
+                    if request.name != "list_devices"
+                        && let Some(result) = self.elsewhere(name, &request.name, arguments).await?
+                    {
+                        return Ok(result.into());
+                    }
+                }
+                _ => return Err(ErrorData::invalid_params("device must be a name", None)),
+            }
+            tools()
+                .call(ToolCallContext::new(self, request, context))
+                .await
+        };
         tokio::select! {
-            result = router.call(ToolCallContext::new(self, request, context)) => result,
+            result = call => result,
             () = given_up.cancelled() => Err(ErrorData::internal_error("Cancelled", None)),
         }
     }
+}
+
+pub fn system_name() -> String {
+    fs::read_to_string("/etc/os-release")
+        .ok()
+        .and_then(|text| {
+            let name = text.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="))?;
+            Some(name.trim_matches('"').to_owned())
+        })
+        .unwrap_or_else(|| match std::env::consts::OS {
+            "windows" => "Windows".into(),
+            "macos" => "macOS".into(),
+            other => other.into(),
+        })
 }
 
 pub fn computer_name() -> String {
@@ -793,15 +978,20 @@ mod tests {
         })
     }
 
-    /// Reads on until command 1 has printed `text`.
+    fn id(started: &str) -> u64 {
+        let id = started.strip_prefix("Still running, id ").expect(started);
+        id.lines().next().unwrap().parse().unwrap()
+    }
+
+    /// Reads on until the command has printed `text`.
     /// PowerShell and login shells can take many seconds to start on a busy computer.
-    async fn read_until(computer: &Computer, mut output: String, text: &str) {
+    async fn read_until(computer: &Computer, id: u64, mut output: String, text: &str) {
         for _ in 0..40 {
             if output.contains(text) {
                 return;
             }
             let more = ReadOutput {
-                id: 1,
+                id,
                 wait_seconds: Some(1),
             };
             output = computer.read_output(Parameters(more)).await.unwrap();
@@ -811,14 +1001,14 @@ mod tests {
 
     #[tokio::test]
     async fn commands_report_output_and_exit_code() {
-        let computer = Computer(Arc::new(Shared::allowing_all()));
+        let computer = Computer::new(Arc::new(Shared::allowing_all()));
         let quoted = computer
             .run_command(run(r#"echo "héllo 'there'""#, 20, false))
             .await;
         assert_eq!(quoted.unwrap().trim_end(), "Exit code 0\nhéllo 'there'");
         let failed = computer.run_command(run("exit 7", 20, false)).await;
         assert_eq!(failed.unwrap().trim_end(), "Exit code 7");
-        assert!(computer.0.commands.lock().unwrap().is_empty());
+        assert!(computer.shared.commands.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -847,7 +1037,12 @@ mod tests {
         for kind in Kind::ALL {
             rules.set(kind, crate::permissions::Rule::Block);
         }
-        let computer = Computer(Arc::new(Shared::new(rules, false)));
+        let computer = Computer::new(Arc::new(Shared::new(
+            rules,
+            Folders::default(),
+            true,
+            false,
+        )));
         let path = std::env::temp_dir().join(format!("n4tsulink-no-{}", std::process::id()));
         let shown = path.to_string_lossy().into_owned();
         let command = format!("echo x > '{shown}'");
@@ -876,44 +1071,45 @@ mod tests {
         let folder = ListFolder { path: "~".into() };
         assert!(computer.list_folder(Parameters(folder)).await.is_err());
         fs::remove_file(path).unwrap();
-        let activity = computer.0.activity.lock().unwrap();
+        let activity = computer.shared.activity.lock().unwrap();
         assert_eq!(activity.len(), 5);
         assert!(activity.iter().all(|entry| entry.refused));
     }
 
     #[tokio::test]
     async fn long_commands_can_be_read_and_stopped() {
-        let computer = Computer(Arc::new(Shared::allowing_all()));
+        let computer = Computer::new(Arc::new(Shared::allowing_all()));
         let command = if cfg!(windows) {
             "echo ready; Start-Sleep 60"
         } else {
             "echo ready; sleep 60 | cat"
         };
         let started = computer.run_command(run(command, 1, false)).await.unwrap();
-        assert!(started.starts_with("Still running, id 1"), "{started}");
-        read_until(&computer, started, "ready").await;
+        let id = id(&started);
+        read_until(&computer, id, started, "ready").await;
         // Another connection shares the same commands.
-        let other = Computer(Arc::clone(&computer.0));
+        let other = Computer::new(Arc::clone(&computer.shared));
         assert!(other.list_commands().await.contains("Running"));
         let stopping = Instant::now();
-        let stopped = other.stop_command(Parameters(CommandId { id: 1 })).await;
+        let stopped = other.stop_command(Parameters(CommandId { id })).await;
         assert!(!stopped.unwrap().starts_with("Still running"));
         assert!(stopping.elapsed() < Duration::from_secs(5));
-        assert!(other.0.command(1).is_err());
+        assert!(other.shared.command(id).is_err());
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn interactive_commands_take_input() {
-        let computer = Computer(Arc::new(Shared::allowing_all()));
-        computer.run_command(run("cat", 0, true)).await.unwrap();
+        let computer = Computer::new(Arc::new(Shared::allowing_all()));
+        let started = computer.run_command(run("cat", 0, true)).await;
+        let id = id(&started.unwrap());
         let input = SendInput {
-            id: 1,
+            id,
             text: "hi\n".into(),
         };
         let reply = computer.send_input(Parameters(input)).await.unwrap();
-        read_until(&computer, reply, "hi\n").await;
-        computer.0.stop_all().await;
+        read_until(&computer, id, reply, "hi\n").await;
+        computer.shared.end_own().await;
     }
 
     #[test]
@@ -941,7 +1137,7 @@ mod tests {
 
     #[tokio::test]
     async fn files_round_trip() {
-        let computer = Computer(Arc::new(Shared::allowing_all()));
+        let computer = Computer::new(Arc::new(Shared::allowing_all()));
         let folder = std::env::temp_dir().join(format!("n4tsulink-{}", std::process::id()));
         let path = folder.join("new/notes.txt").to_string_lossy().into_owned();
         let content: String = (1..=5).map(|line| format!("line {line}\n")).collect();

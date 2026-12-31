@@ -5,26 +5,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail, ensure};
 use eframe::egui::{
     self, Align, CornerRadius, Frame, Id, Label, Layout, Margin, OpenUrl, Rect, Sense, Stroke, Ui,
     UiBuilder, pos2, vec2,
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
-use tokio_util::sync::CancellationToken;
 
 use crate::{
+    bridge::{Devices, Door, Reach},
+    folders::{Folders, Found, MOST, describe, home},
     guides::{Guide, guides},
-    link::{self, Address, Setup, State, Status},
-    permissions::{Kind, Rule, Rules},
+    link::{Address, Setup, State},
+    permissions::{Kind, Question, Rule},
+    session::Session,
     theme::{self, BASE, CARD, CORAL, INK, MINT, MOON, MUTED, RAISED, WELL, strong, text},
-    tools::{Shared, computer_name},
+    tools::{Via, computer_name, system_name},
+    update,
 };
 
 const APP_NAME: &str = "N4TSULINK";
 const HIDDEN: &str = "••••••••";
 
-pub fn open(runtime: Runtime) -> Result<()> {
+/// Shows the window until the user closes it. After an update by itself, it opens `quietly`, so
+/// that it does not get in the way of what the user types.
+pub fn open(session: &mut Session, quietly: bool, minimized: bool) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/window.png"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -32,7 +37,8 @@ pub fn open(runtime: Runtime) -> Result<()> {
             .with_app_id("n4tsulink")
             .with_decorations(false)
             .with_inner_size([1000.0, 690.0])
-            .with_min_inner_size([930.0, 600.0])
+            .with_min_inner_size([980.0, 600.0])
+            .with_active(!quietly)
             .with_icon(icon),
         ..Default::default()
     };
@@ -55,7 +61,13 @@ pub fn open(runtime: Runtime) -> Result<()> {
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, runtime)))),
+        Box::new(move |cc| {
+            if minimized {
+                cc.egui_ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+            Ok(Box::new(App::new(&cc.egui_ctx, session)))
+        }),
     )
     .map_err(|error| anyhow!("Could not open the window: {error}"))
 }
@@ -116,17 +128,69 @@ pub fn setup_steps(setup: &Setup) -> Vec<Step> {
 enum Tab {
     Setup,
     Apps,
+    Folders,
+    Devices,
     Permissions,
     Activity,
 }
 
-struct App {
-    runtime: Runtime,
-    secret: Result<String, String>,
-    shared: Arc<Shared>,
-    status: Status,
-    setup: Arc<Mutex<Setup>>,
-    online: Option<(CancellationToken, JoinHandle<()>)>,
+/// Something that is looked up again every few seconds while the user watches it.
+struct Lookout<T> {
+    found: Arc<Mutex<Option<T>>>,
+    /// When the last look began.
+    look: Option<(Instant, JoinHandle<()>)>,
+}
+
+impl<T> Default for Lookout<T> {
+    fn default() -> Self {
+        Self {
+            found: Arc::default(),
+            look: None,
+        }
+    }
+}
+
+impl<T: Clone + Send + 'static> Lookout<T> {
+    /// Returns what the last look found.
+    fn watch<L>(
+        &mut self,
+        ctx: &egui::Context,
+        runtime: &Runtime,
+        look: impl FnOnce() -> L,
+    ) -> Option<T>
+    where
+        L: Future<Output = T> + Send + 'static,
+    {
+        let recent = |(at, look): &(Instant, JoinHandle<()>)| {
+            !look.is_finished() || at.elapsed() < Duration::from_secs(5)
+        };
+        if !self.look.as_ref().is_some_and(recent) {
+            let (look, latest, ctx) = (look(), Arc::clone(&self.found), ctx.clone());
+            let look = runtime.spawn(async move {
+                let found = look.await;
+                *latest.lock().unwrap() = Some(found);
+                ctx.request_repaint();
+            });
+            self.look = Some((Instant::now(), look));
+        }
+        self.found.lock().unwrap().clone()
+    }
+
+    /// Makes the next look start at once.
+    fn renew(&mut self) {
+        self.look = None;
+    }
+}
+
+struct App<'a> {
+    session: &'a mut Session,
+    devices: Lookout<Devices>,
+    folders: Lookout<Vec<Found>>,
+    /// The folder that the user types.
+    typed: String,
+    /// The system's window for choosing a folder, while it is open.
+    picker: Option<JoinHandle<Result<()>>>,
+    system: String,
     /// Chosen by the user. Until then, setup shows itself while it is unfinished.
     tab: Option<Tab>,
     guide: usize,
@@ -137,70 +201,24 @@ struct App {
     problem: Option<String>,
 }
 
-impl App {
-    fn new(ctx: &egui::Context, runtime: Runtime) -> Self {
+impl<'a> App<'a> {
+    fn new(ctx: &egui::Context, session: &'a mut Session) -> Self {
         theme::install(ctx);
-        let setup = Arc::<Mutex<Setup>>::default();
-        let shared = Arc::new(Shared::new(Rules::load(), false));
-        let window = ctx.clone();
-        shared.permissions.ask_with(move || {
-            use egui::{UserAttentionType, ViewportCommand};
-            window.send_viewport_cmd(ViewportCommand::Minimized(false));
-            window.send_viewport_cmd(ViewportCommand::RequestUserAttention(
-                UserAttentionType::Critical,
-            ));
-            window.send_viewport_cmd(ViewportCommand::Focus);
-            window.request_repaint();
-        });
-        let (latest, ctx) = (Arc::clone(&setup), ctx.clone());
-        runtime.spawn(async move {
-            loop {
-                let found = link::check_setup().await;
-                let ready = found.can_start() && found.funnel;
-                let changed = *latest.lock().unwrap() != found;
-                if changed {
-                    *latest.lock().unwrap() = found;
-                    ctx.request_repaint();
-                }
-                tokio::time::sleep(Duration::from_secs(if ready { 15 } else { 3 })).await;
-            }
-        });
+        session.window_opened(ctx);
+        session.touched = Instant::now();
         Self {
-            runtime,
-            secret: link::load_secret().map_err(|error| format!("{error:#}")),
-            shared,
-            status: Arc::new(Mutex::new(State::Offline)),
-            setup,
-            online: None,
+            session,
+            devices: Lookout::default(),
+            folders: Lookout::default(),
+            typed: String::new(),
+            picker: None,
+            system: system_name(),
             tab: None,
             guide: 0,
             copied: None,
             replacing: false,
             question: None,
             problem: None,
-        }
-    }
-
-    fn go_online(&mut self, address: Address) {
-        let before = self.online.take();
-        let stop = CancellationToken::new();
-        let (shared, status) = (Arc::clone(&self.shared), Arc::clone(&self.status));
-        *status.lock().unwrap() = State::Starting("Opening the tunnel");
-        let stopped = stop.clone();
-        let task = self.runtime.spawn(async move {
-            // The old tunnel must be gone before a new one can open.
-            if let Some((stop, task)) = before {
-                stop.cancel();
-                let _ = task.await;
-            }
-            link::run(address, shared, stopped, status).await;
-        });
-        self.online = Some((stop, task));
-    }
-
-    fn go_offline(&mut self) {
-        if let Some((stop, _)) = &self.online {
-            stop.cancel();
         }
     }
 
@@ -282,7 +300,7 @@ impl App {
 
     fn link(&mut self, ui: &mut Ui, address: Option<&Address>) {
         let Some(address) = address else {
-            let message = match &self.secret {
+            let message = match &self.session.secret {
                 Ok(_) => "Your link appears here after setup.",
                 Err(error) => error,
             };
@@ -298,15 +316,8 @@ impl App {
             ));
             at_bottom(ui, |ui| {
                 if theme::button(ui, "Replace link", true).clicked() {
-                    self.secret = link::new_secret().map_err(|error| format!("{error:#}"));
+                    self.session.replace_link();
                     self.replacing = false;
-                    let connected = self.online.as_ref().is_some_and(|(_, t)| !t.is_finished());
-                    if let (true, Ok(secret)) = (connected, &self.secret) {
-                        self.go_online(Address {
-                            host: address.host.clone(),
-                            secret: secret.clone(),
-                        });
-                    }
                 }
                 if theme::button(ui, "Keep it", false).clicked() {
                     self.replacing = false;
@@ -364,8 +375,8 @@ impl App {
             };
             if theme::pill(ui, label, fill, ink, place.size()).clicked() {
                 match address {
-                    Some(address) if !(online || busy) => self.go_online(address.clone()),
-                    _ => self.go_offline(),
+                    Some(address) if !(online || busy) => self.session.go_online(address.clone()),
+                    _ => self.session.go_offline(),
                 }
             }
         });
@@ -377,6 +388,11 @@ impl App {
                 MOON,
                 "Finish the setup first",
                 "Follow the steps on the right. They check themselves off.".into(),
+            ),
+            State::Offline if matches!(self.session.shared.bridge.door(), Door::Open) => (
+                MUTED,
+                "Only your devices can reach this computer",
+                "Go online when you want an app to use this computer's own link.".into(),
             ),
             State::Offline => (
                 MUTED,
@@ -395,9 +411,17 @@ impl App {
             ),
             State::Online(_) => (
                 MINT,
-                "Apps with your link can use this computer",
-                "They can do what you chose under Permissions. Closing this window also takes you offline."
-                    .into(),
+                if self.session.shared.bridge.is_on() {
+                    "Apps with your link can use your devices"
+                } else {
+                    "Apps with your link can use this computer"
+                },
+                if self.session.stays_in_tray() {
+                    "They can do what you chose under Permissions. The link stays online when you close this window. The tray icon shows it."
+                } else {
+                    "They can do what you chose under Permissions. Closing this window also takes you offline."
+                }
+                .into(),
             ),
             State::Failed(error) => (CORAL, "Could not stay online", error.clone()),
         };
@@ -460,6 +484,135 @@ impl App {
             });
             ui.add_space(8.0);
         }
+        if !(setup.installed && setup.signed_in && setup.funnel) {
+            ui.label(text(
+                "The first two steps are enough if your apps use the link of another device of yours. See Devices.",
+                13.0,
+                MUTED,
+            ));
+        }
+    }
+
+    fn tray(&mut self, ui: &mut Ui) {
+        let keep = self.session.keep_in_tray();
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(44.0);
+                ui.label(strong("Stay in the tray", 15.0, INK));
+                // The width of the two choices.
+                ui.add_space(ui.available_width() - 104.0);
+                if let Some(keep) = choose(ui, &[(true, "On"), (false, "Off")], keep) {
+                    self.problem = self.session.set_keep_in_tray(keep).err().map(not_saved);
+                }
+            });
+            ui.label(text(
+                "Closing the window keeps your link, the bridge and running commands going. Quit from the icon in the system tray to end them.",
+                12.5,
+                MUTED,
+            ));
+            if keep && !self.session.has_tray() {
+                ui.label(text(
+                    "This desktop shows no tray icons, so closing the window still quits.",
+                    12.5,
+                    CORAL,
+                ));
+            }
+        });
+    }
+
+    fn updates(&mut self, ui: &mut Ui, state: &State) {
+        use update::State::*;
+
+        let updates = Arc::clone(&self.session.updates);
+        let found = updates.state();
+        let version = update::VERSION;
+        let (color, status) = match &found {
+            Idle => (MUTED, format!("This is version {version}.")),
+            Checking => (
+                MUTED,
+                format!("This is version {version}. Looking for a newer one ..."),
+            ),
+            Newest => (MINT, format!("This is version {version}, the newest one.")),
+            Downloading(version, percent) => {
+                (MOON, format!("Getting version {version}: {percent}%"))
+            }
+            Installed(version) => (
+                MINT,
+                format!(
+                    "Version {version} is installed. It runs the next time that N4TSULINK opens."
+                ),
+            ),
+            NeedsPassword(version) => (
+                MOON,
+                format!(
+                    "Version {version} is there. Linux asks for your password to install it, because this copy belongs to the system."
+                ),
+            ),
+            ByHand(version, reason) => (
+                CORAL,
+                format!("Version {version} is there, but this copy cannot update itself. {reason}"),
+            ),
+            Failed(error) => (CORAL, format!("Could not update. {error}")),
+        };
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(44.0);
+                ui.label(strong("Automatic updates", 15.0, INK));
+                // The width of the two choices.
+                ui.add_space(ui.available_width() - 104.0);
+                let choices = [(true, "On"), (false, "Off")];
+                if let Some(on) = choose(ui, &choices, updates.is_automatic()) {
+                    self.problem = updates.switch(on).err().map(not_saved);
+                }
+            });
+            ui.label(text(
+                "New versions come from N4TSULINK's own page on GitHub. N4TSULINK checks the file, and never restarts while an app uses this computer.",
+                12.5,
+                MUTED,
+            ));
+            ui.label(text(status, 12.5, color));
+            if let Some(problem) = &self.problem {
+                ui.label(text(problem, 12.5, CORAL));
+            }
+            let busy = self.session.shared.idle().is_none();
+            ui.horizontal(|ui| match &found {
+                Checking | Downloading(..) => {}
+                Installed(_) => {
+                    let online = matches!(state, State::Online(_));
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if theme::button(ui, "Restart now", true).clicked() {
+                            self.session.restart(Some("window"));
+                        }
+                    });
+                    let about = match (busy, online) {
+                        (true, _) => "An app is using this computer.",
+                        (_, true) => "Your link is back after a few seconds.",
+                        _ => "",
+                    };
+                    ui.label(text(about, 12.5, MUTED));
+                }
+                NeedsPassword(_) => {
+                    if theme::button(ui, "Install update", true).clicked() {
+                        let updates = Arc::clone(&updates);
+                        self.session
+                            .runtime
+                            .spawn(async move { updates.install_with_password().await });
+                    }
+                }
+                ByHand(..) => {
+                    if theme::button(ui, "Open download page", true).clicked() {
+                        ui.ctx().open_url(OpenUrl::new_tab(update::RELEASES_PAGE));
+                    }
+                }
+                Idle | Newest | Failed(_) => {
+                    if theme::button(ui, "Check now", false).clicked() {
+                        updates.check_now();
+                    }
+                }
+            });
+        });
     }
 
     fn code(&mut self, ui: &mut Ui, label: &str, content: &str, shown: &str) {
@@ -481,9 +634,14 @@ impl App {
             host: "your-computer.ts.net".into(),
             secret: HIDDEN.into(),
         };
-        let executable = std::env::current_exe().unwrap_or_default();
+        let executable = update::executable();
         let guides = guides(address.unwrap_or(&example), &executable.to_string_lossy());
         ui.label(strong("Which app do you want to connect?", 21.0, INK));
+        ui.label(text(
+            "One link is enough. Through it, the app also reaches your other devices.",
+            13.0,
+            MUTED,
+        ));
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(7.0, 14.0);
@@ -527,15 +685,233 @@ impl App {
         }
     }
 
-    fn permissions(&mut self, ui: &mut Ui) {
-        ui.label(strong("What may apps do?", 21.0, INK));
+    fn folders(&mut self, ui: &mut Ui) {
+        ui.label(strong("Where should apps work?", 21.0, INK));
         ui.label(text(
-            "You decide, whatever the app says. Ask shows you each request here and waits for your answer.",
+            "Apps see this list as soon as they connect, and start in the first folder. The list only guides them. What they may open anywhere on this computer is up to Permissions.",
             13.0,
             MUTED,
         ));
         ui.add_space(6.0);
-        let rules = self.shared.permissions.rules();
+        let shared = Arc::clone(&self.session.shared);
+        let looking = Arc::clone(&shared);
+        let look = || async move { looking.folders.found().await };
+        let found = self.folders.watch(ui.ctx(), &self.session.runtime, look);
+        let list = shared.folders.list();
+        let mut changed = None;
+        if list.is_empty() {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(strong(home().display().to_string(), 14.5, INK));
+                });
+                ui.label(text(
+                    "Your home folder. Apps start here until you add a project folder.",
+                    12.5,
+                    MUTED,
+                ));
+            });
+        }
+        for (index, folder) in list.iter().enumerate() {
+            let name = folder.display().to_string();
+            let there = found
+                .iter()
+                .flatten()
+                .all(|(known, there)| *known != name || *there);
+            ui.push_id(index, |ui| {
+                card(ui, |ui| {
+                    let (color, state) = match (there, index) {
+                        (false, _) => (CORAL, "Not there now"),
+                        (true, 0) => (MINT, "Apps start here"),
+                        _ => (MUTED, ""),
+                    };
+                    titled(ui, &name, color, state);
+                    if !there {
+                        ui.label(text(
+                            "It may have been moved or deleted, or its drive is not connected.",
+                            12.5,
+                            MUTED,
+                        ));
+                    }
+                    ui.horizontal(|ui| {
+                        if index > 0 && theme::button(ui, "Start here", false).clicked() {
+                            changed = Some(shared.folders.start_in(folder));
+                        }
+                        if theme::button(ui, "Remove", false).clicked() {
+                            changed = Some(shared.folders.remove(folder));
+                        }
+                    });
+                });
+            });
+        }
+        ui.add_space(6.0);
+        if list.len() < MOST {
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - 186.0;
+                let field = Frame::new()
+                    .fill(WELL)
+                    .corner_radius(17)
+                    .inner_margin(Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.typed)
+                                .hint_text("Type or paste a folder")
+                                .frame(Frame::NONE)
+                                .desired_width(width - 28.0),
+                        )
+                    })
+                    .inner;
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if theme::button(ui, "Add", true).clicked() || entered {
+                    changed = Some(self.add_typed_folder());
+                }
+                if theme::button(ui, "Choose ...", false).clicked() && self.picker.is_none() {
+                    let shared = Arc::clone(&shared);
+                    let ctx = ui.ctx().clone();
+                    self.picker = Some(self.session.runtime.spawn(async move {
+                        let asked = Instant::now();
+                        let dialog = rfd::AsyncFileDialog::new().set_title("Choose a project folder");
+                        let chosen = dialog.pick_folder().await;
+                        ctx.request_repaint();
+                        match chosen {
+                            Some(folder) => shared.folders.add(folder.path().into()),
+                            // Nobody can close a window this fast, so there was none.
+                            None if asked.elapsed() < Duration::from_millis(400) => bail!(
+                                "This system has no window for choosing a folder. Type or paste the folder instead."
+                            ),
+                            None => Ok(()),
+                        }
+                    }));
+                }
+            });
+        } else {
+            let full = format!("The list is full. It holds {MOST} folders.");
+            ui.label(text(full, 13.0, MUTED));
+        }
+        if self.picker.as_ref().is_some_and(JoinHandle::is_finished)
+            && let Some(picker) = self.picker.take()
+        {
+            changed = self.session.runtime.block_on(picker).ok();
+        }
+        if let Some(changed) = changed {
+            self.problem = changed.err().map(|error| format!("{error:#}"));
+            self.folders.renew();
+        }
+        if let Some(problem) = &self.problem {
+            ui.label(text(problem, 13.0, CORAL));
+        }
+    }
+
+    fn add_typed_folder(&mut self) -> Result<()> {
+        let typed = self.typed.trim();
+        if typed.is_empty() {
+            return Ok(());
+        }
+        // Without a list, a relative path would begin at home, which is what people expect here.
+        let folder = Folders::default().resolve(typed).unwrap_or_default();
+        ensure!(folder.is_dir(), "{} is not a folder here", folder.display());
+        self.session.shared.folders.add(folder)?;
+        self.typed.clear();
+        Ok(())
+    }
+
+    fn devices(&mut self, ui: &mut Ui) {
+        ui.label(strong("Your devices", 21.0, INK));
+        ui.label(text(
+            "One link is enough. An app that has the link of one device can use all of them. Each device follows its own permissions, and asks you in its own window.",
+            13.0,
+            MUTED,
+        ));
+        ui.add_space(6.0);
+        let on = self.session.shared.bridge.is_on();
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_min_height(44.0);
+                ui.label(strong("Bridge", 15.0, INK));
+                // The width of the two choices.
+                ui.add_space(ui.available_width() - 104.0);
+                if let Some(on) = choose(ui, &[(true, "On"), (false, "Off")], on) {
+                    self.problem = self.session.shared.bridge.switch(on).err().map(not_saved);
+                }
+            });
+            ui.label(text(
+                "On lets your other computers on this Tailscale account use this one, and lets this computer's link reach them.",
+                12.5,
+                MUTED,
+            ));
+            if let (true, Door::Stuck(reason)) = (on, self.session.shared.bridge.door()) {
+                ui.label(text(reason, 12.5, CORAL));
+            }
+        });
+        if let Some(problem) = &self.problem {
+            ui.label(text(problem, 13.0, CORAL));
+        }
+        if !on {
+            return;
+        }
+        let bridge = Arc::clone(&self.session.shared.bridge);
+        let look = || async move { bridge.survey().await };
+        let found = self.devices.watch(ui.ctx(), &self.session.runtime, look);
+        let Some(Ok((name, devices))) = found else {
+            if found.is_none() {
+                ui.label(text("Looking for your devices ...", 13.0, MUTED));
+            }
+            return;
+        };
+        device(ui, &name, MINT, "This computer", &self.system);
+        for (other, reach) in &devices {
+            let (color, state, detail) = match reach {
+                Reach::Ready(hello) => (
+                    MINT,
+                    "Ready",
+                    &*format!(
+                        "{}, N4TSULINK {}\nWorks in {}",
+                        hello.system,
+                        hello.version,
+                        describe(&hello.folders)
+                    ),
+                ),
+                Reach::Closed => (
+                    CORAL,
+                    "Not answering",
+                    "Wake it up, open N4TSULINK on it and keep it running. It needs version 0.2.0 or newer, with the bridge on.",
+                ),
+                Reach::Offline => (
+                    MUTED,
+                    "Offline",
+                    "Turn it on, and check that Tailscale is connected there.",
+                ),
+                Reach::Refused(reason) => (CORAL, "Not ready", reason.as_str()),
+            };
+            device(ui, &other.name, color, state, detail);
+        }
+        ui.add_space(6.0);
+        ui.label(strong("Add a device", 15.0, INK));
+        for (index, step) in [
+            "Install Tailscale on it, and sign in with the same account as here.",
+            "Open N4TSULINK on it and keep it running. It does not have to go online.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            ui.horizontal_top(|ui| {
+                theme::marker(ui, index + 1, false);
+                ui.vertical(|ui| {
+                    ui.add_space(5.0);
+                    ui.label(text(*step, 13.0, MUTED));
+                });
+            });
+        }
+    }
+
+    fn permissions(&mut self, ui: &mut Ui) {
+        ui.label(strong("What may apps do?", 21.0, INK));
+        ui.label(text(
+            "You decide, whatever the app says. Ask shows you each request here and waits for your answer. This also holds for apps that come through your other devices.",
+            13.0,
+            MUTED,
+        ));
+        ui.add_space(6.0);
+        let rules = self.session.shared.permissions.rules();
         for kind in Kind::ALL {
             let about = match kind {
                 Kind::Read => {
@@ -548,29 +924,25 @@ impl App {
                     "Run commands and type into them. A command can also read and change files, so Allow here opens everything."
                 }
             };
-            Frame::new()
-                .fill(BASE)
-                .corner_radius(24)
-                .inner_margin(Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let choices = [
-                        (Rule::Allow, "Allow"),
-                        (Rule::Ask, "Ask"),
-                        (Rule::Block, "Block"),
-                    ];
-                    ui.horizontal(|ui| {
-                        ui.label(strong(kind.name(), 15.0, INK));
-                        // The width of the three choices.
-                        ui.add_space(ui.available_width() - 220.0);
-                        ui.push_id(kind.word(), |ui| {
-                            if let Some(rule) = choose(ui, &choices, rules.get(kind)) {
-                                self.set_rule(kind, rule);
-                            }
-                        });
+            card(ui, |ui| {
+                let choices = [
+                    (Rule::Allow, "Allow"),
+                    (Rule::Ask, "Ask"),
+                    (Rule::Block, "Block"),
+                ];
+                ui.horizontal(|ui| {
+                    ui.set_min_height(44.0);
+                    ui.label(strong(kind.name(), 15.0, INK));
+                    // The width of the three choices.
+                    ui.add_space(ui.available_width() - 199.0);
+                    ui.push_id(kind.word(), |ui| {
+                        if let Some(rule) = choose(ui, &choices, rules.get(kind)) {
+                            self.set_rule(kind, rule);
+                        }
                     });
-                    ui.label(text(about, 12.5, MUTED));
                 });
+                ui.label(text(about, 12.5, MUTED));
+            });
         }
         if let Some(problem) = &self.problem {
             ui.label(text(problem, 13.0, CORAL));
@@ -578,14 +950,13 @@ impl App {
     }
 
     fn set_rule(&mut self, kind: Kind, rule: Rule) {
-        let saved = self.shared.permissions.set(kind, rule);
-        self.problem = saved.err().map(|error| {
-            format!("This applies until you close N4TSULINK, but was not saved. {error:#}")
-        });
+        let saved = self.session.shared.permissions.set(kind, rule);
+        self.problem = saved.err().map(not_saved);
     }
 
     /// Takes the place of the pages while an app waits for an answer.
-    fn question(&mut self, ui: &mut Ui, id: u64, kind: Kind, request: &str, behind: usize) {
+    fn question(&mut self, ui: &mut Ui, question: &Question, behind: usize) {
+        let (id, kind) = (question.id, question.kind);
         let since = match self.question {
             Some((shown, since)) if shown == id => since,
             _ => {
@@ -605,8 +976,12 @@ impl App {
             1 => " One more request waits after this.".into(),
             count => format!(" {count} more requests wait after this."),
         };
+        let through = match &question.from {
+            Some(from) => format!("It comes through your device {}. ", from.device),
+            None => String::new(),
+        };
         ui.label(text(
-            format!("Nothing happens until you answer. No answer counts as no.{more}"),
+            format!("{through}Nothing happens until you answer. No answer counts as no.{more}"),
             13.0,
             MUTED,
         ));
@@ -620,7 +995,7 @@ impl App {
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width() - 14.0);
-                    ui.add(Label::new(text(request, 12.5, INK).monospace()).wrap());
+                    ui.add(Label::new(text(&question.text, 12.5, INK).monospace()).wrap());
                 });
             let end = page.state.offset.y + page.inner_rect.height();
             if end + 1.0 < page.content_size.y {
@@ -641,10 +1016,10 @@ impl App {
                     ui.disable();
                 }
                 if theme::button(ui, "Allow once", true).clicked() {
-                    self.shared.permissions.answer(id, true);
+                    self.session.shared.permissions.answer(id, true);
                 }
                 if theme::button(ui, "Refuse", false).clicked() {
-                    self.shared.permissions.answer(id, false);
+                    self.session.shared.permissions.answer(id, false);
                 }
                 let always = match kind {
                     Kind::Read => "Always allow reading",
@@ -654,7 +1029,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if theme::pill(ui, always, CARD, MUTED, vec2(0.0, 34.0)).clicked() {
                         self.set_rule(kind, Rule::Allow);
-                        self.shared.permissions.answer(id, true);
+                        self.session.shared.permissions.answer(id, true);
                     }
                 });
             });
@@ -663,10 +1038,10 @@ impl App {
 
     fn activity(&self, ui: &mut Ui) {
         ui.label(strong("What apps did here", 21.0, INK));
-        let activity = self.shared.activity.lock().unwrap();
+        let activity = self.session.shared.activity.lock().unwrap();
         if activity.is_empty() {
             ui.label(text(
-                "Nothing yet. Every command and file an app uses is listed here until you close N4TSULINK.",
+                "Nothing yet. Every command and file an app uses is listed here until you quit N4TSULINK.",
                 13.0,
                 MUTED,
             ));
@@ -682,6 +1057,12 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(strong(entry.tool.replace('_', " "), 13.0, INK));
+                        let via = match &entry.via {
+                            Some(Via::From(device)) => format!("from {device}"),
+                            Some(Via::On(device)) => format!("on {device}"),
+                            None => String::new(),
+                        };
+                        ui.label(text(via, 12.0, MUTED));
                         if entry.refused {
                             ui.label(strong("Refused", 12.0, CORAL));
                         }
@@ -697,6 +1078,43 @@ impl App {
                 });
         }
     }
+}
+
+fn not_saved(error: anyhow::Error) -> String {
+    format!("This applies until you quit N4TSULINK, but was not saved. {error:#}")
+}
+
+fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    Frame::new()
+        .fill(BASE)
+        .corner_radius(24)
+        .inner_margin(Margin::same(18))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui);
+        });
+}
+
+/// The first line of a card: a dot and a name, and its state on the right.
+fn titled(ui: &mut Ui, name: &str, color: egui::Color32, state: &str) {
+    ui.horizontal(|ui| {
+        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.5, color);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(strong(state, 12.5, color));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(strong(name, 14.5, INK)).truncate())
+                    .on_hover_text(name);
+            });
+        });
+    });
+}
+
+fn device(ui: &mut Ui, name: &str, color: egui::Color32, state: &str, detail: &str) {
+    card(ui, |ui| {
+        titled(ui, name, color, state);
+        ui.label(text(detail, 12.5, MUTED));
+    });
 }
 
 /// One choice out of a few, as a dark track with the current one raised.
@@ -716,7 +1134,7 @@ fn choose<T: Copy + PartialEq>(ui: &mut Ui, choices: &[(T, &str)], current: T) -
                     } else {
                         (WELL, MUTED)
                     };
-                    let response = theme::pill(ui, name, fill, ink, vec2(0.0, 34.0));
+                    let response = theme::padded(ui, name, fill, ink, vec2(0.0, 34.0), 25.0);
                     response.widget_info(|| {
                         let kind = egui::WidgetType::SelectableLabel;
                         egui::WidgetInfo::selected(kind, true, selected, name)
@@ -774,31 +1192,59 @@ fn duration(time: Duration) -> String {
     }
 }
 
-impl eframe::App for App {
+impl eframe::App for App<'_> {
+    /// Also runs while the window is hidden or minimized.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        use egui::ViewportCommand;
+
+        let (used, minimized) = ctx.input(|input| {
+            let minimized = input.viewport().minimized == Some(true);
+            (!input.events.is_empty(), minimized)
+        });
+        if used {
+            self.session.touched = Instant::now();
+        }
+        let how = if minimized { "minimized" } else { "quiet" };
+        if self.session.attend(Some(how)) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        if self.session.is_ending() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         const BAR: f32 = 64.0;
         const EDGE: f32 = 28.0;
-        let state = self.status.lock().unwrap().clone();
-        let setup = self.setup.lock().unwrap().clone();
-        let address = match &self.secret {
-            Ok(secret) if setup.can_start() => Some(Address {
-                host: setup.host.clone(),
-                secret: secret.clone(),
-            }),
-            _ => None,
-        };
+        let state = self.session.state();
+        let setup = self.session.setup.lock().unwrap().clone();
+        let address = self.session.address();
         // Times on screen move on, and calls from apps arrive on another thread.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
 
         let window = ui.max_rect();
         ui.painter().rect_filled(window, 0, BASE);
         theme::window_frame(ui, BAR);
-        let title = Rect::from_min_size(window.min + vec2(EDGE, 0.0), vec2(300.0, BAR));
+        let title = Rect::from_min_size(window.min + vec2(EDGE, 0.0), vec2(400.0, BAR));
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(title)
                 .layout(Layout::left_to_right(Align::Center)),
-            |ui| ui.label(strong(APP_NAME, 20.0, INK)),
+            |ui| {
+                ui.label(strong(APP_NAME, 20.0, INK));
+                let (badge, _) = ui.allocate_exact_size(vec2(50.0, 22.0), Sense::hover());
+                ui.painter().rect_filled(badge, 11, MOON);
+                theme::centered(ui.painter(), badge.center(), "BETA", 11.0, CARD);
+                use update::State::{ByHand, Installed, NeedsPassword};
+                let found = self.session.updates.state();
+                if matches!(found, Installed(_) | NeedsPassword(_) | ByHand(..)) {
+                    ui.add_space(8.0);
+                    if theme::button(ui, "Update ready", false).clicked() {
+                        self.tab = Some(Tab::Setup);
+                    }
+                }
+            },
         );
 
         let content = Rect::from_min_max(
@@ -827,13 +1273,15 @@ impl eframe::App for App {
             .unwrap_or(if ready { Tab::Apps } else { Tab::Setup });
         let inside = right.shrink2(vec2(24.0, 22.0));
         ui.scope_builder(UiBuilder::new().max_rect(inside).id_salt("right"), |ui| {
-            if let Some((id, kind, request, behind)) = self.shared.permissions.next() {
-                self.question(ui, id, kind, &request, behind);
+            if let Some((question, behind)) = self.session.shared.permissions.next() {
+                self.question(ui, &question, behind);
                 return;
             }
             let tabs = [
                 (Tab::Setup, "Setup"),
-                (Tab::Apps, "Connect an app"),
+                (Tab::Apps, "Apps"),
+                (Tab::Folders, "Folders"),
+                (Tab::Devices, "Devices"),
                 (Tab::Permissions, "Permissions"),
                 (Tab::Activity, "Activity"),
             ];
@@ -848,25 +1296,19 @@ impl eframe::App for App {
                     // Leaves room for the scroll bar.
                     ui.set_max_width(ui.available_width() - 14.0);
                     match tab {
-                        Tab::Setup => self.setup(ui, &setup),
+                        Tab::Setup => {
+                            self.setup(ui, &setup);
+                            self.tray(ui);
+                            self.updates(ui, &state);
+                        }
                         Tab::Apps => self.apps(ui, address.as_ref()),
+                        Tab::Folders => self.folders(ui),
+                        Tab::Devices => self.devices(ui),
                         Tab::Permissions => self.permissions(ui),
                         Tab::Activity => self.activity(ui),
                     }
                 });
         });
-    }
-}
-
-impl Drop for App {
-    /// Closing the window ends the tunnel and every command that an app started.
-    fn drop(&mut self) {
-        if let Some((stop, task)) = self.online.take() {
-            stop.cancel();
-            self.runtime.block_on(async {
-                let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
-            });
-        }
     }
 }
 
