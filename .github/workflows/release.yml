@@ -100,6 +100,12 @@ jobs:
           Start-Sleep 1
           Save-Screen after-sign-in
           Stop-Process $app
+          $app.WaitForExit()
+          # Without an icon in the tray, it starts as a minimized window.
+          Set-Content -NoNewline "$env:APPDATA/n4tsulink/config/tray" off
+          $app = Start-Process dist/N4TSULINK-windows-x64.exe start -PassThru
+          Wait-Window $app
+          Stop-Process $app
       - if: always()
         uses: actions/upload-artifact@v4
         with:

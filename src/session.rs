@@ -475,7 +475,6 @@ pub fn run(runtime: Runtime, words: &[&str]) -> Result<()> {
     loop {
         if open {
             app::open(&mut session, quietly, minimized && quietly)?;
-            quietly = false;
             // A tray that was not there yet when N4TSULINK started may be there by now.
             session.show_in_tray();
         }
@@ -484,7 +483,8 @@ pub fn run(runtime: Runtime, words: &[&str]) -> Result<()> {
         if session.is_ending() || !session.stays_in_tray() || !session.wait(|_| false) {
             break;
         }
-        open = true;
+        // From now on, the user opens it.
+        (open, quietly) = (true, false);
     }
     session.close();
     let anew = session.end.take().unwrap_or_default();

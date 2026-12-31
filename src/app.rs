@@ -65,11 +65,9 @@ pub fn open(session: &mut Session, quietly: bool, minimized: bool) -> Result<()>
         APP_NAME,
         options,
         Box::new(move |cc| {
-            if minimized {
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
-            Ok(Box::new(App::new(&cc.egui_ctx, session)))
+            let mut app = App::new(&cc.egui_ctx, session);
+            app.minimize = minimized;
+            Ok(Box::new(app))
         }),
     )
     .map_err(|error| anyhow!("Could not open the window: {error}"))
@@ -205,6 +203,8 @@ struct App<'a> {
     question: Option<(u64, Instant)>,
     /// The page of Activity that the user went back to. Until then, it is the newest one.
     page: Option<usize>,
+    /// Windows would never show a window that is minimized before its first frame.
+    minimize: bool,
     problem: Option<String>,
 }
 
@@ -227,6 +227,7 @@ impl<'a> App<'a> {
             replacing: false,
             question: None,
             page: None,
+            minimize: false,
             problem: None,
         }
     }
@@ -1326,6 +1327,14 @@ impl eframe::App for App<'_> {
         let address = self.session.address();
         // Times on screen move on, and calls from apps arrive on another thread.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
+        if self.minimize {
+            ui.ctx().request_repaint();
+            if ui.ctx().cumulative_frame_nr() > 0 {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.minimize = false;
+            }
+        }
 
         let window = ui.max_rect();
         ui.painter().rect_filled(window, 0, BASE);
