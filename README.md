@@ -108,7 +108,7 @@ n4tsulink permit run allow   # read, change or run, then allow, ask or block
 - **Activity** lists every command and file that apps used or were refused, up to the last 100 since you opened the window.
 - Going offline or closing the window ends the tunnel and the commands that apps left running.
 
-The secret is stored on your computer in `~/.config/n4tsulink` on Linux and `%APPDATA%\n4tsulink\config` on Windows. To check that your link works from outside, N4TSULINK looks up your computer's public name with Cloudflare's DNS service at 1.1.1.1. It sends nothing else to anyone but Tailscale and the apps you connect.
+The secret is stored on your computer in `~/.config/n4tsulink` on Linux and `%APPDATA%\n4tsulink\config` on Windows. To check that your link works from outside, N4TSULINK looks up your computer's public name with Cloudflare's DNS service at 1.1.1.1. If your network blocks that, it skips the check. It sends nothing else to anyone but Tailscale and the apps you connect.
 
 ## Without a window
 
