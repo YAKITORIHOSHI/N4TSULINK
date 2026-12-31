@@ -41,7 +41,8 @@ pub fn open(session: &mut Session, quietly: bool) -> Result<()> {
             .with_decorations(false)
             .with_inner_size([1000.0, 690.0])
             .with_min_inner_size([980.0, 600.0])
-            .with_active(!quietly)
+            // A window that opens like this stays hidden on Windows.
+            .with_active(!quietly || cfg!(windows))
             .with_icon(icon),
         ..Default::default()
     };

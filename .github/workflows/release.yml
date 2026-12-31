@@ -67,7 +67,8 @@ jobs:
               if ($app.MainWindowTitle -eq "N4TSULINK") { return "The window came after $second s" }
             }
             Save-Screen missing
-            throw "The window did not come"
+            Get-Content error.txt
+            throw "The window did not come. Did the app end: $($app.HasExited)"
           }
           $app = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru -RedirectStandardError error.txt
           Wait-Window $app
@@ -103,7 +104,7 @@ jobs:
           $app.WaitForExit()
           # Without an icon in the tray, it starts with its window.
           Set-Content -NoNewline "$env:APPDATA/n4tsulink/config/tray" off
-          $app = Start-Process dist/N4TSULINK-windows-x64.exe start -PassThru
+          $app = Start-Process dist/N4TSULINK-windows-x64.exe start -PassThru -RedirectStandardError error.txt
           Wait-Window $app
           Stop-Process $app
       - if: always()
