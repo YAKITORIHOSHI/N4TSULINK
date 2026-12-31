@@ -1,0 +1,95 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build and publish that version.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    # The oldest supported system, so that the result also runs on newer ones and on Linux Mint 21.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: |
+          mkdir dist
+          cp target/release/n4tsulink dist/N4TSULINK-linux-x64
+          packaging/linux/build-deb.sh target/release/n4tsulink dist/N4TSULINK-linux-x64.deb
+      - name: Install the package and open the window
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ./dist/N4TSULINK-linux-x64.deb xvfb libgl1-mesa-dri
+          n4tsulink --version
+          status=0
+          LIBGL_ALWAYS_SOFTWARE=1 timeout 10 xvfb-run -a n4tsulink || status=$?
+          test "$status" -eq 124
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - shell: pwsh
+        run: |
+          mkdir dist | Out-Null
+          Copy-Item target/release/n4tsulink.exe dist/N4TSULINK-windows-x64.exe
+      - name: Open the window
+        shell: pwsh
+        run: |
+          $app = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru -RedirectStandardError error.txt
+          Start-Sleep 10
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $size = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size
+          $picture = New-Object System.Drawing.Bitmap $size.Width, $size.Height
+          [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $size)
+          $picture.Save("$pwd/window.png")
+          Get-Content error.txt
+          if ($app.HasExited) { throw "The app closed with exit code $($app.ExitCode)" }
+          Stop-Process $app
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: window
+          path: window.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "{linux,windows}"
+          merge-multiple: true
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+          test "$GITHUB_REF_NAME" = "v$version"
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --title "N4TSULINK $version" --notes-file packaging/release-notes.md

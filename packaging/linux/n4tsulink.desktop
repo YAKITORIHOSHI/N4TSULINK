@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=N4TSULINK
+Comment=Give any MCP app a permanent, private URL to this computer
+Exec=n4tsulink
+Icon=n4tsulink
+StartupWMClass=n4tsulink
+Terminal=false
+Categories=Network;Utility;
+Keywords=MCP;AI;Tailscale;
