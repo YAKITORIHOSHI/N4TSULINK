@@ -24,7 +24,7 @@ use crate::{
 /// How long nobody has used this computer or the window before an update restarts it.
 const RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How long the desktop has at sign-in to show its tray.
-const TRAY_AFTER: Duration = Duration::from_secs(60);
+const TRAY_AFTER: Duration = Duration::from_secs(30);
 /// How often, and with which pauses, the link tries to come back by itself.
 const RETURNS: u32 = 40;
 const RETURN_AFTER: Duration = Duration::from_secs(15);
@@ -459,9 +459,10 @@ pub fn run(runtime: Runtime, words: &[&str]) -> Result<()> {
     };
     let was_online = at_sign_in && folder.join(ONLINE).exists();
     let mut session = Session::new(runtime, has("online") || was_online);
-    let mut open = !(has("tray") && session.stays_in_tray());
-    let mut quietly = ["quiet", "minimized", "tray"].into_iter().any(has);
-    let mut minimized = has("minimized");
+    // Version 0.2.0 calls a minimized window by its name.
+    let hidden = has("tray") || has("minimized");
+    let mut open = !(hidden && session.stays_in_tray());
+    let mut quietly = hidden || has("quiet");
     if at_sign_in {
         let until = Instant::now() + TRAY_AFTER;
         let called = session.wait(|session| {
@@ -470,11 +471,11 @@ pub fn run(runtime: Runtime, words: &[&str]) -> Result<()> {
         });
         // Without an icon, the window has to show that N4TSULINK runs.
         open = !session.is_ending() && (called || !session.stays_in_tray());
-        (quietly, minimized) = (!called, !called);
+        quietly = !called;
     }
     loop {
         if open {
-            app::open(&mut session, quietly, minimized && quietly)?;
+            app::open(&mut session, quietly)?;
             // A tray that was not there yet when N4TSULINK started may be there by now.
             session.show_in_tray();
         }

@@ -32,7 +32,7 @@ const HIDDEN: &str = "••••••••";
 
 /// Shows the window until the user closes it. After an update by itself, it opens `quietly`, so
 /// that it does not get in the way of what the user types.
-pub fn open(session: &mut Session, quietly: bool, minimized: bool) -> Result<()> {
+pub fn open(session: &mut Session, quietly: bool) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/window.png"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -64,11 +64,7 @@ pub fn open(session: &mut Session, quietly: bool, minimized: bool) -> Result<()>
     eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| {
-            let mut app = App::new(&cc.egui_ctx, session);
-            app.minimize = minimized;
-            Ok(Box::new(app))
-        }),
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, session)))),
     )
     .map_err(|error| anyhow!("Could not open the window: {error}"))
 }
@@ -203,8 +199,6 @@ struct App<'a> {
     question: Option<(u64, Instant)>,
     /// The page of Activity that the user went back to. Until then, it is the newest one.
     page: Option<usize>,
-    /// Windows would never show a window that is minimized before its first frame.
-    minimize: bool,
     problem: Option<String>,
 }
 
@@ -227,7 +221,6 @@ impl<'a> App<'a> {
             replacing: false,
             question: None,
             page: None,
-            minimize: false,
             problem: None,
         }
     }
@@ -538,7 +531,7 @@ impl<'a> App<'a> {
             let how = if self.session.stays_in_tray() {
                 "N4TSULINK opens in the system tray, without its window."
             } else {
-                "N4TSULINK opens with its window minimized, because it has no icon in the tray."
+                "N4TSULINK opens with its window, because it has no icon in the tray."
             };
             ui.label(text(
                 format!("{how} Your link comes back by itself if you were online before."),
@@ -1309,7 +1302,12 @@ impl eframe::App for App<'_> {
         if used {
             self.session.touched = Instant::now();
         }
-        let how = if minimized { "minimized" } else { "quiet" };
+        // Windows does not show a new window that starts minimized.
+        let how = if minimized && self.session.stays_in_tray() {
+            "tray"
+        } else {
+            "quiet"
+        };
         if self.session.attend(Some(how)) {
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1327,14 +1325,6 @@ impl eframe::App for App<'_> {
         let address = self.session.address();
         // Times on screen move on, and calls from apps arrive on another thread.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
-        if self.minimize {
-            ui.ctx().request_repaint();
-            if ui.ctx().cumulative_frame_nr() > 0 {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                self.minimize = false;
-            }
-        }
 
         let window = ui.max_rect();
         ui.painter().rect_filled(window, 0, BASE);

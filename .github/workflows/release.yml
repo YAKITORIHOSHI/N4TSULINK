@@ -101,7 +101,7 @@ jobs:
           Save-Screen after-sign-in
           Stop-Process $app
           $app.WaitForExit()
-          # Without an icon in the tray, it starts as a minimized window.
+          # Without an icon in the tray, it starts with its window.
           Set-Content -NoNewline "$env:APPDATA/n4tsulink/config/tray" off
           $app = Start-Process dist/N4TSULINK-windows-x64.exe start -PassThru
           Wait-Window $app
