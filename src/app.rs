@@ -32,7 +32,7 @@ pub fn open(runtime: Runtime) -> Result<()> {
             .with_app_id("n4tsulink")
             .with_decorations(false)
             .with_inner_size([1000.0, 690.0])
-            .with_min_inner_size([900.0, 600.0])
+            .with_min_inner_size([930.0, 600.0])
             .with_icon(icon),
         ..Default::default()
     };
