@@ -25,7 +25,7 @@ const APP_NAME: &str = "N4TSULINK";
 const HIDDEN: &str = "••••••••";
 
 pub fn open(runtime: Runtime) -> Result<()> {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png"))?;
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/window.png"))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(APP_NAME)

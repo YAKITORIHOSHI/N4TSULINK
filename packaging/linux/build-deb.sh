@@ -12,7 +12,9 @@ chmod 755 "$root"
 
 install -Dm755 "$executable" "$root/usr/bin/n4tsulink"
 install -Dm644 packaging/linux/n4tsulink.desktop "$root/usr/share/applications/n4tsulink.desktop"
-install -Dm644 assets/icon.png "$root/usr/share/icons/hicolor/256x256/apps/n4tsulink.png"
+for size in 16 24 32 48 256; do
+    install -Dm644 "assets/icon/$size.png" "$root/usr/share/icons/hicolor/${size}x$size/apps/n4tsulink.png"
+done
 install -Dm644 LICENSE "$root/usr/share/doc/n4tsulink/copyright"
 install -Dm644 assets/fonts/Montserrat-OFL.txt "$root/usr/share/doc/n4tsulink/Montserrat-OFL.txt"
 install -d "$root/DEBIAN"

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="night" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4364D0"/><stop offset=".5" stop-color="#22367E"/><stop offset="1" stop-color="#0C1534"/></linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#C6D5FF"/></linearGradient>
+  </defs>
+  <path d="M1016 512C1016 759 1021 880 951 951C880 1021 759 1016 512 1016C265 1016 144 1021 73 951C3 880 8 759 8 512C8 265 3 144 73 73C144 3 265 8 512 8C759 8 880 3 951 73C1021 144 1016 265 1016 512Z" fill="url(#night)"/>
+  <g transform="translate(494 512) rotate(-10)">
+    <ellipse cx="-170" rx="190" ry="400" fill="#9DB8FF"/>
+    <ellipse cx="-186" rx="112" ry="306" fill="#0C1534"/>
+    <path d="M-150 -236H354a86 86 0 0 1 86 86V150a86 86 0 0 1 -86 86H-150Z" transform="translate(6 34)" fill="#0C1534" opacity=".55"/>
+    <path d="M-150 -236H354a86 86 0 0 1 86 86V150a86 86 0 0 1 -86 86H-150Z" fill="url(#paper)"/>
+    <g fill="none" stroke="#14214B" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"><path d="M40-100 156 0 40 100"/></g>
+  </g>
+</svg>
