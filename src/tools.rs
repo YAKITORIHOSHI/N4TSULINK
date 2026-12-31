@@ -793,6 +793,22 @@ mod tests {
         })
     }
 
+    /// Reads on until command 1 has printed `text`.
+    /// PowerShell and login shells can take many seconds to start on a busy computer.
+    async fn read_until(computer: &Computer, mut output: String, text: &str) {
+        for _ in 0..40 {
+            if output.contains(text) {
+                return;
+            }
+            let more = ReadOutput {
+                id: 1,
+                wait_seconds: Some(1),
+            };
+            output = computer.read_output(Parameters(more)).await.unwrap();
+        }
+        panic!("{text:?} is missing: {output}");
+    }
+
     #[tokio::test]
     async fn commands_report_output_and_exit_code() {
         let computer = Computer(Arc::new(Shared::allowing_all()));
@@ -873,20 +889,9 @@ mod tests {
         } else {
             "echo ready; sleep 60 | cat"
         };
-        let mut started = computer.run_command(run(command, 1, false)).await.unwrap();
+        let started = computer.run_command(run(command, 1, false)).await.unwrap();
         assert!(started.starts_with("Still running, id 1"), "{started}");
-        // PowerShell can take many seconds to start on a busy computer.
-        for _ in 0..40 {
-            if started.contains("ready") {
-                break;
-            }
-            let more = ReadOutput {
-                id: 1,
-                wait_seconds: Some(1),
-            };
-            started = computer.read_output(Parameters(more)).await.unwrap();
-        }
-        assert!(started.contains("ready"), "{started}");
+        read_until(&computer, started, "ready").await;
         // Another connection shares the same commands.
         let other = Computer(Arc::clone(&computer.0));
         assert!(other.list_commands().await.contains("Running"));
@@ -907,7 +912,7 @@ mod tests {
             text: "hi\n".into(),
         };
         let reply = computer.send_input(Parameters(input)).await.unwrap();
-        assert!(reply.ends_with("hi\n"), "{reply}");
+        read_until(&computer, reply, "hi\n").await;
         computer.0.stop_all().await;
     }
 
