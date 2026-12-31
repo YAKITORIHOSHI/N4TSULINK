@@ -1,2 +1,2 @@
 # N4TSULINK
-A self-hosted MCP server by N4TSUKI that gives any MCP-compatible AI or app a permanent URL to your own machines.
+N4TSULINK is a self-hosted MCP URL connector made by N4TSUKI. It lets any MCP-compatible client, such as AI assistants, code editors, agents or your own scripts, run commands and work with files on your computers through a permanent Tailscale Funnel link. You start it when you need it and stop it when you're done. It is designed for testing cross-platform projects on Ubuntu, Windows and Linux Mint, with authentication to keep the public link private.
