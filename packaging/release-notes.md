@@ -8,6 +8,8 @@ N4TSULINK is in **BETA**: it works, but expect changes and tell us about [proble
 - **Work starts in your home folder,** also when you have project folders. The app names the folder that it works in.
 - **Apps ask before they look elsewhere.** They are told to ask you in your chat when they need something outside those folders. Nothing is locked, so you can say yes.
 
+Known issue: on Windows, with **Start when you sign in** on and **Stay in the tray** off, the window may not appear after you sign in. Leave **Stay in the tray** on there.
+
 **New in 0.2.0**
 
 - **One link reaches all your devices.** An app that has the link of one computer can use your other computers too, as long as they are on the same Tailscale account and N4TSULINK runs on them. The **Devices** page shows which ones are ready.
