@@ -4,6 +4,10 @@ N4TSULINK is a self-hosted MCP URL connector made by N4TSUKI. It lets any MCP-co
 
 ![The N4TSULINK window, online, with instructions for connecting Claude](docs/window.png)
 
+You stay in control: by default, nothing is read, changed or run until you allow it in this window.
+
+![N4TSULINK showing a command that an app wants to run, with the buttons Allow once, Refuse and Always allow commands](docs/permission.png)
+
 ## Download
 
 Get the file for your computer from the [latest release](https://github.com/YAKITORIHOSHI/N4TSULINK/releases/latest).
@@ -71,13 +75,37 @@ Use the header when an app supports it, because URLs end up in logs and browser 
 
 To use several computers, run N4TSULINK on each one and add each link to your app under its own name.
 
+## Choose what apps may do
+
+Under **Permissions**, you choose Allow, Ask or Block for each of these:
+
+| Permission | Covers |
+| --- | --- |
+| Read files | `read_file`, `list_folder` |
+| Change files | `write_file`, `edit_file` |
+| Run commands | `run_command`, `send_input` |
+
+- **Ask** is the default. The window shows the full request and waits. If you refuse, do not answer within 45 seconds, or go offline, nothing happens.
+- **Allow** and **Block** apply at once and are remembered. **Always allow** on a request is the same as choosing Allow.
+- N4TSULINK checks this itself, so it holds for every app, whatever approval settings the app has.
+- An app can always see the computer's name, system and home folder, and can follow or stop the commands that apps started.
+- Commands are not limited to reading or changing what you allowed there. If you allow all commands, you allow everything.
+- Apps cannot use the file tools to change N4TSULINK's own settings.
+
+Without a window, nobody can answer, so Ask counts as no. Choose in the window first, or use the command line, and then restart `serve` or your app:
+
+```bash
+n4tsulink permit             # show what apps may do
+n4tsulink permit run allow   # read, change or run, then allow, ask or block
+```
+
 ## Stay safe
 
-- **Your link is a password.** Anyone who has it can run commands as you and read or change your files while you are online. Do not share it or show it in screenshots. The window hides the secret part.
-- **An AI can be tricked.** A web page or file can contain instructions that a model follows. Keep your app's approval prompts on, and go offline when you are done.
-- **There are no folder limits.** An app can reach everything that your account can reach.
+- **Your link is a password.** While you are online, anyone who has it can do what your permissions allow, and ask you for the rest. Do not share it or show it in screenshots. The window hides the secret part.
+- **An AI can be tricked.** A web page or file can contain instructions that a model follows. Read each request before you allow it, and go offline when you are done.
+- **There are no folder limits.** What you allow applies to everything that your account can reach.
 - If your link leaks, select **Replace**. The old one stops working at once.
-- **Activity** lists every command and file that apps used since you opened the window.
+- **Activity** lists every command and file that apps used or were refused, up to the last 100 since you opened the window.
 - Going offline or closing the window ends the tunnel and the commands that apps left running.
 
 The secret is stored on your computer in `~/.config/n4tsulink` on Linux and `%APPDATA%\n4tsulink\config` on Windows. To check that your link works from outside, N4TSULINK looks up your computer's public name with Cloudflare's DNS service at 1.1.1.1. It sends nothing else to anyone but Tailscale and the apps you connect.
@@ -97,6 +125,7 @@ On Windows, add `| Out-Host` in PowerShell to see the output: `.\N4TSULINK-windo
 | --- | --- |
 | "Another tunnel is already open on this computer" | Close the other N4TSULINK. If there is none, run `tailscale funnel status` to see what uses it. |
 | "Waiting for the internet to find it" for more than 10 minutes | Check in the [Tailscale admin console](https://console.tailscale.com/admin/dns) that MagicDNS and HTTPS certificates are on. |
+| The app says the user did not answer, or that a call was refused | Open the N4TSULINK window and ask the app to try again, or change **Permissions**. |
 | The app cannot connect | Check that N4TSULINK says **Online**, and copy the link again. |
 
 ## Build it yourself

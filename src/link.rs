@@ -53,14 +53,14 @@ impl Address {
     }
 }
 
-fn secret_file() -> Result<PathBuf> {
+pub fn settings_file(name: &str) -> Result<PathBuf> {
     let project = directories::ProjectDirs::from("", "", "n4tsulink")
         .context("Could not find your settings folder")?;
-    Ok(project.config_dir().join("secret"))
+    Ok(project.config_dir().join(name))
 }
 
 pub fn load_secret() -> Result<String> {
-    let file = secret_file()?;
+    let file = settings_file("secret")?;
     match fs::read_to_string(&file) {
         Ok(text) => {
             let secret = text.trim();
@@ -81,12 +81,12 @@ pub fn new_secret() -> Result<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("No random numbers: {error}"))?;
     let secret: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let file = secret_file()?;
+    let file = settings_file("secret")?;
     save_private(&file, &secret).with_context(|| format!("Could not save {}", file.display()))?;
     Ok(secret)
 }
 
-fn save_private(file: &Path, content: &str) -> std::io::Result<()> {
+pub fn save_private(file: &Path, content: &str) -> std::io::Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -222,6 +222,17 @@ async fn gate(
     Extracted((secret, server)): Extracted<(Arc<str>, Server)>,
     request: Request,
 ) -> Response {
+    let mut response = answer(&secret, &server, request).await;
+    // A refused request may not have been read to its end. Tailscale would still reuse the
+    // connection, and the next app's request would fail on it.
+    if !response.status().is_success() {
+        let close = header::HeaderValue::from_static("close");
+        response.headers_mut().insert(header::CONNECTION, close);
+    }
+    response
+}
+
+async fn answer(secret: &str, server: &Server, request: Request) -> Response {
     let path = request.uri().path();
     let (given, refusal) = if path == "/mcp" {
         let given = request
@@ -253,6 +264,7 @@ pub async fn run(address: Address, shared: Arc<Shared>, stop: CancellationToken,
         result = serve(&address, &shared, &set) => result,
         () = stop.cancelled() => Ok(()),
     };
+    shared.permissions.refuse_all();
     shared.stop_all().await;
     set(match result {
         Ok(()) => State::Offline,
@@ -380,9 +392,13 @@ mod tests {
     const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     async fn start() -> String {
+        start_with(Arc::new(Shared::allowing_all())).await
+    }
+
+    async fn start_with(shared: Arc<Shared>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let router = router(SECRET, Arc::default());
+        let router = router(SECRET, shared);
         tokio::spawn(async move { axum::serve(listener, router).await });
         base
     }
@@ -419,6 +435,8 @@ mod tests {
             }
             let reply = request.send().await.unwrap();
             assert_eq!(reply.status(), expected, "{path} {bearer:?}");
+            let closes = reply.headers().contains_key("connection");
+            assert_eq!(closes, expected != 200, "{path} {bearer:?}");
         }
     }
 
@@ -451,6 +469,33 @@ mod tests {
         )
         .await;
         assert_eq!(missing["result"]["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn a_question_ends_when_the_app_gives_up() {
+        let shared = Arc::<Shared>::default();
+        shared.permissions.ask_with(|| {});
+        let base = start_with(Arc::clone(&shared)).await;
+        let app = tokio::spawn(
+            call(
+                format!("{base}/{SECRET}/mcp"),
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "run_command", "arguments": {"command": "echo no"}}}),
+            )
+            .send(),
+        );
+        let asking = async |expected: bool| {
+            timeout(Duration::from_secs(5), async {
+                while shared.permissions.next().is_some() != expected {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the question appears and goes away in time");
+        };
+        asking(true).await;
+        app.abort();
+        asking(false).await;
     }
 
     #[test]

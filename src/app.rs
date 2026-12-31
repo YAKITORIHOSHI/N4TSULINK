@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     guides::{Guide, guides},
     link::{self, Address, Setup, State, Status},
+    permissions::{Kind, Rule, Rules},
     theme::{self, BASE, CARD, CORAL, INK, MINT, MOON, MUTED, RAISED, WELL, strong, text},
     tools::{Shared, computer_name},
 };
@@ -115,6 +116,7 @@ pub fn setup_steps(setup: &Setup) -> Vec<Step> {
 enum Tab {
     Setup,
     Apps,
+    Permissions,
     Activity,
 }
 
@@ -130,12 +132,26 @@ struct App {
     guide: usize,
     copied: Option<(Id, Instant)>,
     replacing: bool,
+    /// The question on screen, and since when.
+    question: Option<(u64, Instant)>,
+    problem: Option<String>,
 }
 
 impl App {
     fn new(ctx: &egui::Context, runtime: Runtime) -> Self {
         theme::install(ctx);
         let setup = Arc::<Mutex<Setup>>::default();
+        let shared = Arc::new(Shared::new(Rules::load(), false));
+        let window = ctx.clone();
+        shared.permissions.ask_with(move || {
+            use egui::{UserAttentionType, ViewportCommand};
+            window.send_viewport_cmd(ViewportCommand::Minimized(false));
+            window.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                UserAttentionType::Critical,
+            ));
+            window.send_viewport_cmd(ViewportCommand::Focus);
+            window.request_repaint();
+        });
         let (latest, ctx) = (Arc::clone(&setup), ctx.clone());
         runtime.spawn(async move {
             loop {
@@ -152,7 +168,7 @@ impl App {
         Self {
             runtime,
             secret: link::load_secret().map_err(|error| format!("{error:#}")),
-            shared: Arc::default(),
+            shared,
             status: Arc::new(Mutex::new(State::Offline)),
             setup,
             online: None,
@@ -160,6 +176,8 @@ impl App {
             guide: 0,
             copied: None,
             replacing: false,
+            question: None,
+            problem: None,
         }
     }
 
@@ -378,7 +396,7 @@ impl App {
             State::Online(_) => (
                 MINT,
                 "Apps with your link can use this computer",
-                "They can run commands, and read or change your files. Closing this window also takes you offline."
+                "They can do what you chose under Permissions. Closing this window also takes you offline."
                     .into(),
             ),
             State::Failed(error) => (CORAL, "Could not stay online", error.clone()),
@@ -403,41 +421,6 @@ impl App {
                             ui.ctx().open_url(OpenUrl::new_tab(page));
                         }
                     });
-                });
-            });
-    }
-
-    fn tabs(&mut self, ui: &mut Ui, current: Tab) {
-        Frame::new()
-            .fill(WELL)
-            .corner_radius(22)
-            .inner_margin(Margin::same(5))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (tab, name) in [
-                        (Tab::Setup, "Setup"),
-                        (Tab::Apps, "Connect an app"),
-                        (Tab::Activity, "Activity"),
-                    ] {
-                        let (fill, ink) = if tab == current {
-                            (RAISED, INK)
-                        } else {
-                            (WELL, MUTED)
-                        };
-                        let response = theme::pill(ui, name, fill, ink, vec2(0.0, 34.0));
-                        response.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::SelectableLabel,
-                                true,
-                                tab == current,
-                                name,
-                            )
-                        });
-                        if response.clicked() {
-                            self.tab = Some(tab);
-                        }
-                    }
                 });
             });
     }
@@ -544,6 +527,140 @@ impl App {
         }
     }
 
+    fn permissions(&mut self, ui: &mut Ui) {
+        ui.label(strong("What may apps do?", 21.0, INK));
+        ui.label(text(
+            "You decide, whatever the app says. Ask shows you each request here and waits for your answer.",
+            13.0,
+            MUTED,
+        ));
+        ui.add_space(6.0);
+        let rules = self.shared.permissions.rules();
+        for kind in Kind::ALL {
+            let about = match kind {
+                Kind::Read => {
+                    "Read files and list folders. This includes private files, such as saved keys."
+                }
+                Kind::Change => {
+                    "Create, replace and edit files. This includes files that start programs when you sign in."
+                }
+                Kind::Run => {
+                    "Run commands and type into them. A command can also read and change files, so Allow here opens everything."
+                }
+            };
+            Frame::new()
+                .fill(BASE)
+                .corner_radius(24)
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let choices = [
+                        (Rule::Allow, "Allow"),
+                        (Rule::Ask, "Ask"),
+                        (Rule::Block, "Block"),
+                    ];
+                    ui.horizontal(|ui| {
+                        ui.label(strong(kind.name(), 15.0, INK));
+                        // The width of the three choices.
+                        ui.add_space(ui.available_width() - 220.0);
+                        ui.push_id(kind.word(), |ui| {
+                            if let Some(rule) = choose(ui, &choices, rules.get(kind)) {
+                                self.set_rule(kind, rule);
+                            }
+                        });
+                    });
+                    ui.label(text(about, 12.5, MUTED));
+                });
+        }
+        if let Some(problem) = &self.problem {
+            ui.label(text(problem, 13.0, CORAL));
+        }
+    }
+
+    fn set_rule(&mut self, kind: Kind, rule: Rule) {
+        let saved = self.shared.permissions.set(kind, rule);
+        self.problem = saved.err().map(|error| {
+            format!("This applies until you close N4TSULINK, but was not saved. {error:#}")
+        });
+    }
+
+    /// Takes the place of the pages while an app waits for an answer.
+    fn question(&mut self, ui: &mut Ui, id: u64, kind: Kind, request: &str, behind: usize) {
+        let since = match self.question {
+            Some((shown, since)) if shown == id => since,
+            _ => {
+                let now = Instant::now();
+                self.question = Some((id, now));
+                now
+            }
+        };
+        let title = match kind {
+            Kind::Read => "An app wants to read this",
+            Kind::Change => "An app wants to change this",
+            Kind::Run => "An app wants to run this",
+        };
+        ui.label(strong(title, 21.0, INK));
+        let more = match behind {
+            0 => String::new(),
+            1 => " One more request waits after this.".into(),
+            count => format!(" {count} more requests wait after this."),
+        };
+        ui.label(text(
+            format!("Nothing happens until you answer. No answer counts as no.{more}"),
+            13.0,
+            MUTED,
+        ));
+        ui.add_space(6.0);
+        let area = ui.available_rect_before_wrap();
+        let shown = area.with_max_y(area.bottom() - 54.0);
+        ui.painter().rect_filled(shown, 22, WELL);
+        ui.scope_builder(UiBuilder::new().max_rect(shown.shrink(16.0)), |ui| {
+            let page = egui::ScrollArea::vertical()
+                .id_salt(id)
+                .auto_shrink(false)
+                .show(ui, |ui| {
+                    ui.set_max_width(ui.available_width() - 14.0);
+                    ui.add(Label::new(text(request, 12.5, INK).monospace()).wrap());
+                });
+            let end = page.state.offset.y + page.inner_rect.height();
+            if end + 1.0 < page.content_size.y {
+                let place = Rect::from_center_size(shown.center_bottom(), vec2(214.0, 26.0));
+                ui.painter().rect_filled(place, 13, MOON);
+                let hint = "Scroll down to read all of it";
+                theme::centered(ui.painter(), place.center(), hint, 12.0, BASE);
+            }
+        });
+        // A click that was meant for something else must not answer a question that just appeared.
+        let ready = since.elapsed() > Duration::from_millis(700);
+        // The second one is for when the app gives up.
+        let next = if ready { 1000 } else { 100 };
+        ui.ctx().request_repaint_after(Duration::from_millis(next));
+        ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+            at_bottom(ui, |ui| {
+                if !ready {
+                    ui.disable();
+                }
+                if theme::button(ui, "Allow once", true).clicked() {
+                    self.shared.permissions.answer(id, true);
+                }
+                if theme::button(ui, "Refuse", false).clicked() {
+                    self.shared.permissions.answer(id, false);
+                }
+                let always = match kind {
+                    Kind::Read => "Always allow reading",
+                    Kind::Change => "Always allow changes",
+                    Kind::Run => "Always allow commands",
+                };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::pill(ui, always, CARD, MUTED, vec2(0.0, 34.0)).clicked() {
+                        self.set_rule(kind, Rule::Allow);
+                        self.shared.permissions.answer(id, true);
+                    }
+                });
+            });
+        });
+    }
+
     fn activity(&self, ui: &mut Ui) {
         ui.label(strong("What apps did here", 21.0, INK));
         let activity = self.shared.activity.lock().unwrap();
@@ -565,6 +682,9 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(strong(entry.tool.replace('_', " "), 13.0, INK));
+                        if entry.refused {
+                            ui.label(strong("Refused", 12.0, CORAL));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let ago = format!("{} ago", duration(entry.at.elapsed()));
                             ui.label(text(ago, 12.0, MUTED));
@@ -577,6 +697,37 @@ impl App {
                 });
         }
     }
+}
+
+/// One choice out of a few, as a dark track with the current one raised.
+fn choose<T: Copy + PartialEq>(ui: &mut Ui, choices: &[(T, &str)], current: T) -> Option<T> {
+    let mut chosen = None;
+    Frame::new()
+        .fill(WELL)
+        .corner_radius(22)
+        .inner_margin(Margin::same(5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(choice, name) in choices {
+                    let selected = choice == current;
+                    let (fill, ink) = if selected {
+                        (RAISED, INK)
+                    } else {
+                        (WELL, MUTED)
+                    };
+                    let response = theme::pill(ui, name, fill, ink, vec2(0.0, 34.0));
+                    response.widget_info(|| {
+                        let kind = egui::WidgetType::SelectableLabel;
+                        egui::WidgetInfo::selected(kind, true, selected, name)
+                    });
+                    if response.clicked() {
+                        chosen = Some(choice);
+                    }
+                }
+            });
+        });
+    chosen
 }
 
 /// A row of buttons along the lower edge of the area.
@@ -676,7 +827,19 @@ impl eframe::App for App {
             .unwrap_or(if ready { Tab::Apps } else { Tab::Setup });
         let inside = right.shrink2(vec2(24.0, 22.0));
         ui.scope_builder(UiBuilder::new().max_rect(inside).id_salt("right"), |ui| {
-            self.tabs(ui, tab);
+            if let Some((id, kind, request, behind)) = self.shared.permissions.next() {
+                self.question(ui, id, kind, &request, behind);
+                return;
+            }
+            let tabs = [
+                (Tab::Setup, "Setup"),
+                (Tab::Apps, "Connect an app"),
+                (Tab::Permissions, "Permissions"),
+                (Tab::Activity, "Activity"),
+            ];
+            if let Some(chosen) = choose(ui, &tabs, tab) {
+                self.tab = Some(chosen);
+            }
             ui.add_space(12.0);
             egui::ScrollArea::vertical()
                 .id_salt((tab as u8, self.guide))
@@ -687,6 +850,7 @@ impl eframe::App for App {
                     match tab {
                         Tab::Setup => self.setup(ui, &setup),
                         Tab::Apps => self.apps(ui, address.as_ref()),
+                        Tab::Permissions => self.permissions(ui),
                         Tab::Activity => self.activity(ui),
                     }
                 });

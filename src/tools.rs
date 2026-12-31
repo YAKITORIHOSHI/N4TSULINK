@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     io::Read as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
@@ -15,10 +15,14 @@ use std::{
 
 use process_wrap::tokio::*;
 use rmcp::{
-    ServerHandler,
-    handler::server::wrapper::Parameters,
-    model::{Implementation, ServerCapabilities, ServerConfig},
-    schemars, tool, tool_handler, tool_router,
+    ErrorData, RoleServer, ServerHandler,
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    model::{
+        CallToolRequestParams, CallToolResponse, Implementation, ServerCapabilities, ServerConfig,
+    },
+    schemars,
+    service::RequestContext,
+    tool, tool_handler, tool_router,
 };
 use serde::Deserialize;
 use tokio::{
@@ -28,6 +32,11 @@ use tokio::{
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
+
+use crate::{
+    link::settings_file,
+    permissions::{Kind, Permissions, Rules},
+};
 
 /// Unread output kept for each command. The oldest is dropped first.
 const OUTPUT_LIMIT: usize = 50_000;
@@ -44,11 +53,13 @@ pub struct Activity {
     pub at: Instant,
     pub tool: &'static str,
     pub detail: String,
+    pub refused: bool,
 }
 
 /// State shared by every connection, because some apps connect again for each call.
 #[derive(Default)]
 pub struct Shared {
+    pub permissions: Permissions,
     pub activity: Mutex<VecDeque<Activity>>,
     /// Print each call, for use without a window.
     echo: bool,
@@ -57,24 +68,57 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn printing() -> Self {
+    /// `echo` prints each call, for use without a window.
+    pub fn new(rules: Rules, echo: bool) -> Self {
         Self {
-            echo: true,
+            permissions: Permissions::new(rules),
+            echo,
             ..Self::default()
         }
     }
 
-    fn record(&self, tool: &'static str, detail: impl Into<String>) {
-        let detail = detail.into();
+    #[cfg(test)]
+    pub fn allowing_all() -> Self {
+        let mut rules = Rules::default();
+        for kind in Kind::ALL {
+            rules.set(kind, crate::permissions::Rule::Allow);
+        }
+        Self::new(rules, false)
+    }
+
+    /// Checks the user's permission, and lists the call under Activity either way.
+    /// `request` is what the user gets to see when asked.
+    async fn permit(
+        &self,
+        tool: &'static str,
+        kind: Kind,
+        detail: &str,
+        request: &str,
+    ) -> Result<(), String> {
+        let answer = self.permissions.check(kind, request).await;
+        self.log(tool, detail, answer.is_err());
+        answer
+    }
+
+    fn record(&self, tool: &'static str, detail: &str) {
+        self.log(tool, detail, false);
+    }
+
+    fn log(&self, tool: &'static str, detail: &str, refused: bool) {
         if self.echo {
-            eprintln!("{tool}  {}", detail.lines().next().unwrap_or_default());
+            let refused = if refused { "refused  " } else { "" };
+            eprintln!(
+                "{refused}{tool}  {}",
+                detail.lines().next().unwrap_or_default()
+            );
         }
         let mut activity = self.activity.lock().unwrap();
         activity.truncate(99);
         activity.push_front(Activity {
             at: Instant::now(),
             tool,
-            detail,
+            detail: detail.to_owned(),
+            refused,
         });
     }
 
@@ -228,7 +272,41 @@ fn resolve(path: &str) -> PathBuf {
     }
 }
 
-fn failure(path: &std::path::Path) -> impl Fn(std::io::Error) -> String {
+/// A path for the user to judge. If a link leads somewhere else, it shows where.
+fn shown(path: &Path) -> String {
+    let real = path.canonicalize().or_else(|_| {
+        let folder = path.parent().unwrap_or(path).canonicalize()?;
+        Ok::<_, std::io::Error>(folder.join(path.file_name().unwrap_or_default()))
+    });
+    let path = path.display().to_string();
+    let text = match real.map(|real| real.display().to_string()) {
+        Ok(real) if real.trim_start_matches(r"\\?\") != path => {
+            format!("{path} (really {})", real.trim_start_matches(r"\\?\"))
+        }
+        _ => path,
+    };
+    text.replace('\n', "\\n")
+}
+
+/// Whoever may change files must not use that to change the permissions themselves.
+fn keep_own_settings(path: &Path) -> Result<(), String> {
+    let own = settings_file("").map_err(|error| error.to_string())?;
+    fs::create_dir_all(&own).map_err(failure(&own))?;
+    if is_inside(path, &own) {
+        return Err("Only the user can change N4TSULINK's own settings.".into());
+    }
+    Ok(())
+}
+
+fn is_inside(path: &Path, folder: &Path) -> bool {
+    let Ok(folder) = folder.canonicalize() else {
+        return false;
+    };
+    path.ancestors()
+        .any(|part| part.canonicalize().is_ok_and(|real| real == folder))
+}
+
+fn failure(path: &Path) -> impl Fn(std::io::Error) -> String {
     move |error| format!("{}: {error}", path.display())
 }
 
@@ -345,8 +423,13 @@ impl Computer {
         )
     )]
     async fn run_command(&self, Parameters(request): Parameters<RunCommand>) -> Reply {
-        self.0.record("run_command", &request.command);
+        let asked = Instant::now();
         let folder = resolve(request.folder.as_deref().unwrap_or_default());
+        // The folder comes first, so that a command cannot end with a false one.
+        let question = format!("In {}:\n\n{}", shown(&folder), request.command);
+        self.0
+            .permit("run_command", Kind::Run, &request.command, &question)
+            .await?;
         if !folder.is_dir() {
             return Err(format!("{} is not a folder", folder.display()));
         }
@@ -397,9 +480,10 @@ impl Computer {
             .await;
             watched.exit.send_replace(Some(describe(status)));
         });
-        Ok(self
-            .report(id, &running, request.wait_seconds.unwrap_or(20))
-            .await)
+        // Waiting for the user counts too, or the app could give up on the call.
+        let left = LONGEST_WAIT.saturating_sub(asked.elapsed().as_secs());
+        let wait = request.wait_seconds.unwrap_or(20).min(left);
+        Ok(self.report(id, &running, wait).await)
     }
 
     #[tool(
@@ -425,7 +509,10 @@ impl Computer {
     )]
     async fn send_input(&self, Parameters(request): Parameters<SendInput>) -> Reply {
         let running = self.0.command(request.id)?;
-        self.0.record("send_input", &request.text);
+        let question = format!("Type into {}:\n\n{}", running.text, request.text);
+        self.0
+            .permit("send_input", Kind::Run, &request.text, &question)
+            .await?;
         {
             let mut stdin = running.stdin.lock().await;
             let stdin = stdin
@@ -487,8 +574,10 @@ impl Computer {
         annotations(title = "Read file", read_only_hint = true, open_world_hint = false)
     )]
     async fn read_file(&self, Parameters(request): Parameters<ReadFile>) -> Reply {
-        self.0.record("read_file", &request.path);
         let path = resolve(&request.path);
+        self.0
+            .permit("read_file", Kind::Read, &request.path, &shown(&path))
+            .await?;
         let file = fs::File::open(&path).map_err(failure(&path))?;
         let size = file.metadata().map_err(failure(&path))?.len();
         let mut bytes = Vec::new();
@@ -535,11 +624,16 @@ impl Computer {
         )
     )]
     async fn write_file(&self, Parameters(request): Parameters<WriteFile>) -> Reply {
-        self.0.record("write_file", &request.path);
         let path = resolve(&request.path);
+        let exists = if path.exists() { "Replace" } else { "Create" };
+        let question = format!("{exists} {} with:\n\n{}", shown(&path), request.content);
+        self.0
+            .permit("write_file", Kind::Change, &request.path, &question)
+            .await?;
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder).map_err(failure(folder))?;
         }
+        keep_own_settings(&path)?;
         fs::write(&path, &request.content).map_err(failure(&path))?;
         Ok(format!(
             "Wrote {} bytes to {}",
@@ -558,8 +652,22 @@ impl Computer {
         )
     )]
     async fn edit_file(&self, Parameters(request): Parameters<EditFile>) -> Reply {
-        self.0.record("edit_file", &request.path);
         let path = resolve(&request.path);
+        let every = if request.replace_all {
+            " everywhere"
+        } else {
+            ""
+        };
+        let question = format!(
+            "In {}, replace{every}:\n\n{}\n\nwith:\n\n{}",
+            shown(&path),
+            request.old_text,
+            request.new_text
+        );
+        self.0
+            .permit("edit_file", Kind::Change, &request.path, &question)
+            .await?;
+        keep_own_settings(&path)?;
         let text = fs::read_to_string(&path).map_err(failure(&path))?;
         let (edited, count) = edit(
             &text,
@@ -576,8 +684,11 @@ impl Computer {
         annotations(title = "List folder", read_only_hint = true, open_world_hint = false)
     )]
     async fn list_folder(&self, Parameters(request): Parameters<ListFolder>) -> Reply {
-        self.0.record("list_folder", &request.path);
         let path = resolve(&request.path);
+        let question = format!("List the folder {}", shown(&path));
+        self.0
+            .permit("list_folder", Kind::Read, &request.path, &question)
+            .await?;
         let mut entries: Vec<String> = fs::read_dir(&path)
             .map_err(failure(&path))?
             .filter_map(Result::ok)
@@ -623,9 +734,23 @@ impl ServerHandler for Computer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(format!(
-                "These tools act on {}, a real computer that belongs to the user. Call computer_info first.",
+                "These tools act on {}, a real computer that belongs to the user. Call computer_info first. The user may be asked to approve a call, so it can take a while. If a call is refused, respect that and tell the user.",
                 computer_name()
             ))
+    }
+
+    /// Ends a call that the app gave up on, so that the user is not asked about it any more.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let given_up = context.ct.clone();
+        let router = Self::tool_router();
+        tokio::select! {
+            result = router.call(ToolCallContext::new(self, request, context)) => result,
+            () = given_up.cancelled() => Err(ErrorData::internal_error("Cancelled", None)),
+        }
     }
 }
 
@@ -670,7 +795,7 @@ mod tests {
 
     #[tokio::test]
     async fn commands_report_output_and_exit_code() {
-        let computer = Computer(Arc::default());
+        let computer = Computer(Arc::new(Shared::allowing_all()));
         let quoted = computer
             .run_command(run(r#"echo "héllo 'there'""#, 20, false))
             .await;
@@ -680,16 +805,87 @@ mod tests {
         assert!(computer.0.commands.lock().unwrap().is_empty());
     }
 
+    #[test]
+    fn own_settings_are_found_through_detours() {
+        let root = std::env::temp_dir().join(format!("n4tsulink-own-{}", std::process::id()));
+        let own = root.join("own");
+        fs::create_dir_all(&own).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        assert!(is_inside(&own.join("permissions.json"), &own));
+        assert!(is_inside(&root.join("other/../own/new/file"), &own));
+        assert!(!is_inside(&root.join("other/file"), &own));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&own, root.join("link")).unwrap();
+            let file = root.join("link/permissions.json");
+            assert!(is_inside(&file, &own));
+            let real = own.canonicalize().unwrap().join("permissions.json");
+            assert!(shown(&file).contains(&format!("(really {})", real.display())));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_calls_do_nothing() {
+        let mut rules = Rules::default();
+        for kind in Kind::ALL {
+            rules.set(kind, crate::permissions::Rule::Block);
+        }
+        let computer = Computer(Arc::new(Shared::new(rules, false)));
+        let path = std::env::temp_dir().join(format!("n4tsulink-no-{}", std::process::id()));
+        let shown = path.to_string_lossy().into_owned();
+        let command = format!("echo x > '{shown}'");
+        assert!(computer.run_command(run(&command, 5, false)).await.is_err());
+        let file = WriteFile {
+            path: shown.clone(),
+            content: "x".into(),
+        };
+        assert!(computer.write_file(Parameters(file)).await.is_err());
+        assert!(!path.exists());
+        fs::write(&path, "kept").unwrap();
+        let edit = EditFile {
+            path: shown.clone(),
+            old_text: "kept".into(),
+            new_text: "lost".into(),
+            replace_all: false,
+        };
+        assert!(computer.edit_file(Parameters(edit)).await.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "kept");
+        let read = ReadFile {
+            path: shown.clone(),
+            first_line: None,
+            lines: None,
+        };
+        assert!(computer.read_file(Parameters(read)).await.is_err());
+        let folder = ListFolder { path: "~".into() };
+        assert!(computer.list_folder(Parameters(folder)).await.is_err());
+        fs::remove_file(path).unwrap();
+        let activity = computer.0.activity.lock().unwrap();
+        assert_eq!(activity.len(), 5);
+        assert!(activity.iter().all(|entry| entry.refused));
+    }
+
     #[tokio::test]
     async fn long_commands_can_be_read_and_stopped() {
-        let computer = Computer(Arc::default());
+        let computer = Computer(Arc::new(Shared::allowing_all()));
         let command = if cfg!(windows) {
             "echo ready; Start-Sleep 60"
         } else {
             "echo ready; sleep 60 | cat"
         };
-        let started = computer.run_command(run(command, 5, false)).await.unwrap();
+        let mut started = computer.run_command(run(command, 1, false)).await.unwrap();
         assert!(started.starts_with("Still running, id 1"), "{started}");
+        // PowerShell can take many seconds to start on a busy computer.
+        for _ in 0..40 {
+            if started.contains("ready") {
+                break;
+            }
+            let more = ReadOutput {
+                id: 1,
+                wait_seconds: Some(1),
+            };
+            started = computer.read_output(Parameters(more)).await.unwrap();
+        }
         assert!(started.contains("ready"), "{started}");
         // Another connection shares the same commands.
         let other = Computer(Arc::clone(&computer.0));
@@ -704,7 +900,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn interactive_commands_take_input() {
-        let computer = Computer(Arc::default());
+        let computer = Computer(Arc::new(Shared::allowing_all()));
         computer.run_command(run("cat", 0, true)).await.unwrap();
         let input = SendInput {
             id: 1,
@@ -740,7 +936,7 @@ mod tests {
 
     #[tokio::test]
     async fn files_round_trip() {
-        let computer = Computer(Arc::default());
+        let computer = Computer(Arc::new(Shared::allowing_all()));
         let folder = std::env::temp_dir().join(format!("n4tsulink-{}", std::process::id()));
         let path = folder.join("new/notes.txt").to_string_lossy().into_owned();
         let content: String = (1..=5).map(|line| format!("line {line}\n")).collect();

@@ -207,6 +207,8 @@ pub fn guides(address: &Address, executable: &str) -> Vec<Guide> {
                 "If it has a field for headers or a token, use the address and the header.".into(),
                 "If it runs on this computer and asks for a command, use the local setup. That one works offline and needs no Tailscale."
                     .into(),
+                "The local setup has no window to ask you in. Choose Allow or Block under Permissions first, because Ask counts as no there."
+                    .into(),
             ],
             copy: vec![
                 ("Your link", url),

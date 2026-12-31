@@ -3,6 +3,7 @@
 mod app;
 mod guides;
 mod link;
+mod permissions;
 mod theme;
 mod tools;
 
@@ -18,6 +19,7 @@ use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 
 use link::{Address, State};
+use permissions::{Kind, Rule, Rules};
 use tools::{Computer, Shared};
 
 const HELP: &str = "N4TSULINK gives any MCP app a permanent, private URL to this computer.
@@ -27,6 +29,9 @@ Usage: n4tsulink [COMMAND]
   (no command)  Open the window
   serve         Go online without a window, until you press Ctrl+C
   stdio         Serve one app on this computer, which starts this command itself
+  permit        Show what apps may do
+  permit read|change|run allow|ask|block
+                Change it. Without a window, ask refuses, because nobody can answer
   --version     Show the version
   --help        Show this text";
 
@@ -51,12 +56,30 @@ fn run() -> Result<()> {
         [] => app::open(Runtime::new()?),
         ["serve"] => Runtime::new()?.block_on(serve()),
         ["stdio"] => Runtime::new()?.block_on(async {
-            let shared = Arc::<Shared>::default();
+            let shared = Arc::new(Shared::new(Rules::load(), false));
             let service = Computer(Arc::clone(&shared)).serve(stdio()).await?;
             service.waiting().await?;
             shared.stop_all().await;
             Ok(())
         }),
+        ["permit"] => {
+            for kind in Kind::ALL {
+                println!("{:<7} {:?}", kind.word(), Rules::load().get(kind));
+            }
+            Ok(())
+        }
+        ["permit", kind, rule] => {
+            let kind = Kind::ALL.into_iter().find(|known| known.word() == *kind);
+            let rule = serde_json::from_value::<Rule>((*rule).into());
+            let (Some(kind), Ok(rule)) = (kind, rule) else {
+                bail!("Use: n4tsulink permit read|change|run allow|ask|block");
+            };
+            let mut rules = Rules::load();
+            rules.set(kind, rule);
+            rules.save()?;
+            println!("{}: {rule:?}. Restart N4TSULINK to use it.", kind.name());
+            Ok(())
+        }
         ["--version" | "-V"] => {
             println!("n4tsulink {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -84,7 +107,17 @@ async fn serve() -> Result<()> {
         host: setup.host,
         secret: link::load_secret()?,
     };
-    let shared = Arc::new(Shared::printing());
+    let rules = Rules::load();
+    for kind in Kind::ALL {
+        if rules.get(kind) == Rule::Ask {
+            println!(
+                "\"{}\" is refused, because nobody can answer without a window. To allow it: n4tsulink permit {} allow",
+                kind.name(),
+                kind.word()
+            );
+        }
+    }
+    let shared = Arc::new(Shared::new(rules, true));
     let status = Arc::new(Mutex::new(State::Starting("Starting")));
     let stop = CancellationToken::new();
     let mut online = tokio::spawn(link::run(
@@ -102,7 +135,7 @@ async fn serve() -> Result<()> {
                 format!("Allow Funnel on this page, then come back:\n  {page}")
             }
             State::Online(_) => format!(
-                "Online. Your link:\n  {}\nAnyone with this link can use this computer. Press Ctrl+C to go offline.",
+                "Online. Your link:\n  {}\nKeep it secret, like a password. Press Ctrl+C to go offline.",
                 address.url()
             ),
             State::Failed(error) => return Err(anyhow!("{error}")),
