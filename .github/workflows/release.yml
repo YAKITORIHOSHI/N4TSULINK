@@ -59,8 +59,19 @@ jobs:
             [System.Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $size)
             $picture.Save("$pwd/window-$name.png")
           }
+          # Without a graphics card, the first window of a program takes a while.
+          function Wait-Window($app) {
+            foreach ($second in 1..30) {
+              Start-Sleep 1
+              $app.Refresh()
+              if ($app.MainWindowTitle -eq "N4TSULINK") { return "The window came after $second s" }
+            }
+            Save-Screen missing
+            throw "The window did not come"
+          }
           $app = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru -RedirectStandardError error.txt
-          Start-Sleep 10
+          Wait-Window $app
+          Start-Sleep 3
           Save-Screen open
           Get-Content error.txt
           if ($app.HasExited) { throw "The app closed with exit code $($app.ExitCode)" }
@@ -73,10 +84,9 @@ jobs:
           if ($app.MainWindowTitle -eq "N4TSULINK") { throw "The window stayed open" }
           $second = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru
           if (-not $second.WaitForExit(10000)) { throw "A second copy stayed open" }
-          Start-Sleep 4
+          Wait-Window $app
+          Start-Sleep 1
           Save-Screen back
-          $app.Refresh()
-          if ($app.MainWindowTitle -ne "N4TSULINK") { throw "The window did not come back" }
           Stop-Process $app
           $app.WaitForExit()
           $app = Start-Process dist/N4TSULINK-windows-x64.exe start -PassThru
@@ -86,9 +96,9 @@ jobs:
           $app.Refresh()
           if ($app.MainWindowTitle -eq "N4TSULINK") { throw "The window opened at sign-in" }
           Start-Process dist/N4TSULINK-windows-x64.exe -Wait
-          Start-Sleep 4
-          $app.Refresh()
-          if ($app.MainWindowTitle -ne "N4TSULINK") { throw "The window did not open after sign-in" }
+          Wait-Window $app
+          Start-Sleep 1
+          Save-Screen after-sign-in
           Stop-Process $app
       - if: always()
         uses: actions/upload-artifact@v4
