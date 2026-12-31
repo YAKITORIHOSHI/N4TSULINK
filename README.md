@@ -138,7 +138,7 @@ n4tsulink permit run allow   # read, change or run, then allow, ask or block
 - **Your devices trust each other.** N4TSULINK lets in only computers that Tailscale lists under your own account, and checks with N4TSULINK there that it really sent the request. That keeps out other people, devices that someone shared with you, web pages, and containers or guests behind one of your devices. It cannot tell N4TSULINK from another program that runs on your device and pretends to be it. So choose **Allow** only if you trust what runs on all your devices.
 - **There are no folder limits.** What you allow applies to everything that your account can reach.
 - If your link leaks, select **Replace**. The old one stops working at once.
-- **Activity** lists every command and file that apps used or were refused, up to the last 100 since you started N4TSULINK.
+- **Activity** lists every command and file that apps used or were refused, since you started N4TSULINK. Each page holds 100 of them, the newest first. After 100 pages, the oldest ones go.
 - **Closing the window does not end the link.** N4TSULINK stays in the system tray, where the dot on its icon is green while you are online. A request that needs your answer opens the window again.
 - **Start when you sign in** can bring your link back without a click from you. Go offline before you quit if you do not want that.
 - Going offline ends the tunnel and the commands that apps left running, also on your other devices. **Quit N4TSULINK** in the tray menu does the same, and also ends the bridge.

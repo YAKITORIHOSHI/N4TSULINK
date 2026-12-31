@@ -14,6 +14,7 @@ use eframe::egui::{
 use tokio::{runtime::Runtime, task::JoinHandle};
 
 use crate::{
+    activity::Via,
     bridge::{Devices, Door, Reach},
     folders::{Folder, Found, MOST, describe, home, resolve},
     guides::{Guide, guides},
@@ -22,7 +23,7 @@ use crate::{
     session::Session,
     startup,
     theme::{self, BASE, CARD, CORAL, INK, MINT, MOON, MUTED, RAISED, WELL, strong, text},
-    tools::{Via, computer_name, system_name},
+    tools::{computer_name, system_name},
     update,
 };
 
@@ -202,6 +203,8 @@ struct App<'a> {
     replacing: bool,
     /// The question on screen, and since when.
     question: Option<(u64, Instant)>,
+    /// The page of Activity that the user went back to. Until then, it is the newest one.
+    page: Option<usize>,
     problem: Option<String>,
 }
 
@@ -223,6 +226,7 @@ impl<'a> App<'a> {
             copied: None,
             replacing: false,
             question: None,
+            page: None,
             problem: None,
         }
     }
@@ -1037,10 +1041,21 @@ impl<'a> App<'a> {
         });
     }
 
-    fn activity(&self, ui: &mut Ui) {
-        ui.label(strong("What apps did here", 21.0, INK));
-        let activity = self.session.shared.activity.lock().unwrap();
-        if activity.is_empty() {
+    fn activity(&mut self, ui: &mut Ui) {
+        let shared = Arc::clone(&self.session.shared);
+        let activity = shared.activity.lock().unwrap();
+        let pages = activity.pages();
+        let newest = pages.end.saturating_sub(1);
+        let page = self.page.unwrap_or(newest).clamp(pages.start, newest);
+        let mut turned = None;
+        // The newest page is the first one.
+        let place = (pages.end - page, pages.len());
+        ui.horizontal(|ui| {
+            ui.set_min_height(34.0);
+            ui.label(strong("What apps did here", 21.0, INK));
+            turned = turn(ui, place);
+        });
+        if pages.is_empty() {
             ui.label(text(
                 "Nothing yet. Every command and file an app uses is listed here until you quit N4TSULINK.",
                 13.0,
@@ -1049,7 +1064,7 @@ impl<'a> App<'a> {
             return;
         }
         ui.add_space(4.0);
-        for entry in activity.iter() {
+        for entry in activity.page(page) {
             Frame::new()
                 .fill(BASE)
                 .corner_radius(18)
@@ -1078,7 +1093,33 @@ impl<'a> App<'a> {
                     }
                 });
         }
+        ui.horizontal(|ui| turned = turned.or(turn(ui, place)));
+        if let Some(older) = turned {
+            let page = if older { page - 1 } else { page + 1 };
+            self.page = (page < newest).then_some(page);
+        }
     }
+}
+
+/// The buttons to the other pages, if there are any. Returns whether an older one is wanted.
+fn turn(ui: &mut Ui, (page, pages): (usize, usize)) -> Option<bool> {
+    let mut wanted = None;
+    if pages > 1 {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            for (older, label, there) in [(true, "Older", page < pages), (false, "Newer", page > 1)]
+            {
+                ui.add_enabled_ui(there, |ui| {
+                    if theme::button(ui, label, false).clicked() {
+                        wanted = Some(older);
+                    }
+                });
+                if older {
+                    ui.label(text(format!("Page {page} of {pages}"), 12.5, MUTED));
+                }
+            }
+        });
+    }
+    wanted
 }
 
 fn not_saved(error: anyhow::Error) -> String {
@@ -1353,7 +1394,7 @@ impl eframe::App for App<'_> {
             }
             ui.add_space(12.0);
             egui::ScrollArea::vertical()
-                .id_salt((tab as u8, self.guide))
+                .id_salt((tab as u8, self.guide, self.page))
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     // Leaves room for the scroll bar.

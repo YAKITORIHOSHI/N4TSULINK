@@ -707,8 +707,8 @@ pub async fn keep_open(shared: Arc<Shared>, stop: CancellationToken) {
 mod tests {
     use super::*;
     use crate::{
+        activity::Via,
         permissions::{Kind, Rule, Rules},
-        tools::Via,
     };
 
     const NAMES: [&str; 9] = [
@@ -871,11 +871,12 @@ mod tests {
             let reply = app.run(name, "echo hello", 20).await.unwrap();
             assert_eq!(reply.trim_end(), "Exit code 0\nhello");
             // Alpha also lists that an app asked for the devices.
-            assert_eq!(alpha.activity.lock().unwrap().len(), on_alpha + 1);
-            assert_eq!(beta.activity.lock().unwrap().len(), on_beta);
+            assert_eq!(alpha.activity.lock().unwrap().all().len(), on_alpha + 1);
+            assert_eq!(beta.activity.lock().unwrap().all().len(), on_beta);
         }
         let via = |shared: &Shared| {
             let activity = shared.activity.lock().unwrap();
+            let activity = activity.all();
             assert_eq!(activity[0].tool, "run_command");
             assert_eq!(activity[0].detail, "echo hello");
             match activity[0].via.as_ref().unwrap() {
@@ -937,6 +938,7 @@ mod tests {
             beta.activity
                 .lock()
                 .unwrap()
+                .all()
                 .iter()
                 .all(|entry| entry.refused)
         );
@@ -1065,7 +1067,7 @@ mod tests {
         assert_eq!(knock("alpha", good, &[]).await, 403, "a used ticket");
 
         // Only alpha's two good requests did anything.
-        assert_eq!(beta.activity.lock().unwrap().len(), 2);
+        assert_eq!(beta.activity.lock().unwrap().all().len(), 2);
 
         // Without Tailscale, nobody can be told apart.
         *beta.bridge.status.lock().unwrap() = json!({"BackendState": "Stopped"});
@@ -1085,7 +1087,7 @@ mod tests {
             .body(call("run_command", json!({"command": "echo in"})).to_string())
             .send();
         assert_eq!(reply.await.unwrap().status(), 401);
-        assert!(alpha.activity.lock().unwrap().is_empty());
+        assert!(alpha.activity.lock().unwrap().all().is_empty());
     }
 
     #[tokio::test]
@@ -1112,7 +1114,7 @@ mod tests {
                     .contains("does not pass calls on")
             );
         }
-        assert!(beta.activity.lock().unwrap().is_empty());
+        assert!(beta.activity.lock().unwrap().all().is_empty());
     }
 
     #[tokio::test]

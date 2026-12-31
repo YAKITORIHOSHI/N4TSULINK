@@ -1,7 +1,7 @@
 //! What a connected app can do on this computer.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     fs,
     io::Read as _,
     path::Path,
@@ -36,6 +36,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    activity::{Activities, Via},
     bridge::{Bridge, Visitor},
     folders::{Folders, home, resolve},
     link::{load_switch, random_hex, settings_file},
@@ -53,27 +54,13 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 type Reply = Result<String, String>;
 
-/// Where a call came from or went to, if another device takes part.
-pub enum Via {
-    From(String),
-    On(String),
-}
-
-pub struct Activity {
-    pub at: Instant,
-    pub tool: String,
-    pub detail: String,
-    pub refused: bool,
-    pub via: Option<Via>,
-}
-
 /// State shared by every connection, because some apps connect again for each call.
 #[derive(Default)]
 pub struct Shared {
     pub permissions: Permissions,
     pub bridge: Arc<Bridge>,
     pub folders: Folders,
-    pub activity: Mutex<VecDeque<Activity>>,
+    pub activity: Mutex<Activities>,
     /// Print each call, for use without a window.
     echo: bool,
     commands: Mutex<BTreeMap<u64, Arc<Running>>>,
@@ -158,14 +145,7 @@ impl Shared {
             );
         }
         let mut activity = self.activity.lock().unwrap();
-        activity.truncate(99);
-        activity.push_front(Activity {
-            at: Instant::now(),
-            tool: tool.to_owned(),
-            detail: detail.to_owned(),
-            refused,
-            via,
-        });
+        activity.add(tool, detail, refused, via);
     }
 
     fn command(&self, id: u64) -> Result<Arc<Running>, String> {
@@ -1094,8 +1074,8 @@ mod tests {
         assert!(computer.list_folder(Parameters(folder)).await.is_err());
         fs::remove_file(path).unwrap();
         let activity = computer.shared.activity.lock().unwrap();
-        assert_eq!(activity.len(), 5);
-        assert!(activity.iter().all(|entry| entry.refused));
+        assert_eq!(activity.all().len(), 5);
+        assert!(activity.all().iter().all(|entry| entry.refused));
     }
 
     #[tokio::test]
