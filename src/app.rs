@@ -20,6 +20,7 @@ use crate::{
     link::{Address, Setup, State},
     permissions::{Kind, Question, Rule},
     session::Session,
+    startup,
     theme::{self, BASE, CARD, CORAL, INK, MINT, MOON, MUTED, RAISED, WELL, strong, text},
     tools::{Via, computer_name, system_name},
     update,
@@ -187,6 +188,8 @@ struct App<'a> {
     session: &'a mut Session,
     devices: Lookout<Devices>,
     folders: Lookout<Vec<Found>>,
+    /// Whether the system starts N4TSULINK at sign-in.
+    startup: Lookout<bool>,
     /// The folder that the user types.
     typed: String,
     /// The system's window for choosing a folder, while it is open.
@@ -211,6 +214,7 @@ impl<'a> App<'a> {
             session,
             devices: Lookout::default(),
             folders: Lookout::default(),
+            startup: Lookout::default(),
             typed: String::new(),
             picker: None,
             system: system_name(),
@@ -498,15 +502,9 @@ impl<'a> App<'a> {
         let keep = self.session.keep_in_tray();
         ui.add_space(6.0);
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(44.0);
-                ui.label(strong("Stay in the tray", 15.0, INK));
-                // The width of the two choices.
-                ui.add_space(ui.available_width() - 104.0);
-                if let Some(keep) = choose(ui, &[(true, "On"), (false, "Off")], keep) {
-                    self.problem = self.session.set_keep_in_tray(keep).err().map(not_saved);
-                }
-            });
+            if let Some(keep) = on_or_off(ui, "Stay in the tray", keep) {
+                self.problem = self.session.set_keep_in_tray(keep).err().map(not_saved);
+            }
             ui.label(text(
                 "Closing the window keeps your link, the bridge and running commands going. Quit from the icon in the system tray to end them.",
                 12.5,
@@ -519,6 +517,29 @@ impl<'a> App<'a> {
                     CORAL,
                 ));
             }
+        });
+    }
+
+    fn startup(&mut self, ui: &mut Ui) {
+        let look = || async { startup::is_on() };
+        let runtime = &self.session.runtime;
+        let on = self.startup.watch(ui.ctx(), runtime, look);
+        ui.add_space(6.0);
+        card(ui, |ui| {
+            if let Some(on) = on_or_off(ui, "Start when you sign in", on.unwrap_or_default()) {
+                self.problem = startup::switch(on).err().map(|error| format!("{error:#}."));
+                self.startup.renew();
+            }
+            let how = if self.session.stays_in_tray() {
+                "N4TSULINK opens in the system tray, without its window."
+            } else {
+                "N4TSULINK opens with its window minimized, because it has no icon in the tray."
+            };
+            ui.label(text(
+                format!("{how} Your link comes back by itself if you were online before."),
+                12.5,
+                MUTED,
+            ));
         });
     }
 
@@ -558,16 +579,9 @@ impl<'a> App<'a> {
         };
         ui.add_space(6.0);
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(44.0);
-                ui.label(strong("Automatic updates", 15.0, INK));
-                // The width of the two choices.
-                ui.add_space(ui.available_width() - 104.0);
-                let choices = [(true, "On"), (false, "Off")];
-                if let Some(on) = choose(ui, &choices, updates.is_automatic()) {
-                    self.problem = updates.switch(on).err().map(not_saved);
-                }
-            });
+            if let Some(on) = on_or_off(ui, "Automatic updates", updates.is_automatic()) {
+                self.problem = updates.switch(on).err().map(not_saved);
+            }
             ui.label(text(
                 "New versions come from N4TSULINK's own page on GitHub. N4TSULINK checks the file, and never restarts while an app uses this computer.",
                 12.5,
@@ -817,15 +831,9 @@ impl<'a> App<'a> {
         ui.add_space(6.0);
         let on = self.session.shared.bridge.is_on();
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(44.0);
-                ui.label(strong("Bridge", 15.0, INK));
-                // The width of the two choices.
-                ui.add_space(ui.available_width() - 104.0);
-                if let Some(on) = choose(ui, &[(true, "On"), (false, "Off")], on) {
-                    self.problem = self.session.shared.bridge.switch(on).err().map(not_saved);
-                }
-            });
+            if let Some(on) = on_or_off(ui, "Bridge", on) {
+                self.problem = self.session.shared.bridge.switch(on).err().map(not_saved);
+            }
             ui.label(text(
                 "On lets your other computers on this Tailscale account use this one, and lets this computer's link reach them.",
                 12.5,
@@ -1155,6 +1163,23 @@ fn device(ui: &mut Ui, name: &str, color: egui::Color32, state: &str, detail: &s
     });
 }
 
+/// The first line of a card with a switch.
+fn on_or_off(ui: &mut Ui, name: &str, on: bool) -> Option<bool> {
+    let row = ui.horizontal_top(|ui| {
+        // The width and the height of the two choices.
+        let (room, middle) = (
+            vec2(ui.available_width() - 111.0, 44.0),
+            Layout::left_to_right(Align::Center),
+        );
+        ui.allocate_ui_with_layout(room, middle, |ui| {
+            ui.set_width(room.x);
+            ui.label(strong(name, 15.0, INK));
+        });
+        choose(ui, &[(true, "On"), (false, "Off")], on)
+    });
+    row.inner
+}
+
 /// One choice out of a few, as a dark track with the current one raised.
 fn choose<T: Copy + PartialEq>(ui: &mut Ui, choices: &[(T, &str)], current: T) -> Option<T> {
     let mut chosen = None;
@@ -1337,6 +1362,7 @@ impl eframe::App for App<'_> {
                         Tab::Setup => {
                             self.setup(ui, &setup);
                             self.tray(ui);
+                            self.startup(ui);
                             self.updates(ui, &state);
                         }
                         Tab::Apps => self.apps(ui, address.as_ref()),

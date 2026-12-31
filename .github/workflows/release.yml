@@ -49,7 +49,7 @@ jobs:
         run: |
           mkdir dist | Out-Null
           Copy-Item target/release/n4tsulink.exe dist/N4TSULINK-windows-x64.exe
-      - name: Open the window, close it to the tray and bring it back
+      - name: Open the window, close it to the tray, and start in the tray
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -77,6 +77,18 @@ jobs:
           Save-Screen back
           $app.Refresh()
           if ($app.MainWindowTitle -ne "N4TSULINK") { throw "The window did not come back" }
+          Stop-Process $app
+          $app.WaitForExit()
+          $app = Start-Process dist/N4TSULINK-windows-x64.exe start -PassThru
+          Start-Sleep 8
+          Save-Screen sign-in
+          if ($app.HasExited) { throw "It did not stay after a start at sign-in" }
+          $app.Refresh()
+          if ($app.MainWindowTitle -eq "N4TSULINK") { throw "The window opened at sign-in" }
+          Start-Process dist/N4TSULINK-windows-x64.exe -Wait
+          Start-Sleep 4
+          $app.Refresh()
+          if ($app.MainWindowTitle -ne "N4TSULINK") { throw "The window did not open after sign-in" }
           Stop-Process $app
       - if: always()
         uses: actions/upload-artifact@v4

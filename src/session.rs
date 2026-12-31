@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     app, bridge,
     link::{self, Address, Setup, State, Status, load_switch, save_switch, settings_file},
+    startup,
     tools::Shared,
     tray::Tray,
     update::{self, Updates},
@@ -22,10 +23,17 @@ use crate::{
 
 /// How long nobody has used this computer or the window before an update restarts it.
 const RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How long the desktop has at sign-in to show its tray.
+const TRAY_AFTER: Duration = Duration::from_secs(60);
+/// How often, and with which pauses, the link tries to come back by itself.
+const RETURNS: u32 = 40;
+const RETURN_AFTER: Duration = Duration::from_secs(15);
 /// The name of the switch among the settings.
 const TRAY_SETTING: &str = "tray";
 /// The file that a second copy leaves for the first one.
 const SHOW: &str = "show";
+/// The file that is there from the time the user goes online until they go offline.
+const ONLINE: &str = "online";
 
 /// What the user chose in the tray's menu, or what else the main thread has to look at.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,8 +83,9 @@ pub struct Session {
     online: Option<(CancellationToken, JoinHandle<()>)>,
     /// Lets the user's other devices in.
     door: Option<(CancellationToken, JoinHandle<()>)>,
-    /// Goes online as soon as the setup allows it, because the link was online before an update.
-    resume: bool,
+    /// The link was online before an update or before this computer was off, so it comes back by
+    /// itself: how often it still tries, and when next.
+    returning: Option<(u32, Instant)>,
     caller: Arc<Caller>,
     events: mpsc::Receiver<Event>,
     tray: Option<Tray>,
@@ -88,7 +97,11 @@ pub struct Session {
 }
 
 impl Session {
-    fn new(runtime: Runtime, resume: bool) -> Self {
+    fn new(runtime: Runtime, returning: bool) -> Self {
+        startup::mend();
+        if !returning {
+            let _ = settings_file(ONLINE).map(fs::remove_file);
+        }
         let (sender, events) = mpsc::channel();
         let caller = Arc::new(Caller {
             events: sender,
@@ -145,7 +158,7 @@ impl Session {
             touched: Instant::now(),
             online: None,
             door: Some((stop, door)),
-            resume,
+            returning: returning.then(|| (RETURNS, Instant::now())),
             caller,
             events,
             tray: None,
@@ -173,6 +186,7 @@ impl Session {
     }
 
     pub fn go_online(&mut self, address: Address) {
+        let _ = settings_file(ONLINE).map(|file| fs::write(file, ""));
         let before = self.online.take();
         let stop = CancellationToken::new();
         let (shared, status) = (Arc::clone(&self.shared), Arc::clone(&self.status));
@@ -190,6 +204,8 @@ impl Session {
     }
 
     pub fn go_offline(&mut self) {
+        let _ = settings_file(ONLINE).map(fs::remove_file);
+        self.returning = None;
         if let Some((stop, _)) = &self.online {
             stop.cancel();
         }
@@ -279,12 +295,7 @@ impl Session {
         while let Ok(event) = self.events.try_recv() {
             wanted |= self.answer(event, window);
         }
-        if self.resume
-            && let Some(address) = self.address()
-        {
-            self.resume = false;
-            self.go_online(address);
-        }
+        self.come_back();
         let look = self.look();
         if let Some(tray) = &mut self.tray {
             tray.show(look);
@@ -303,6 +314,25 @@ impl Session {
         }
         // Without a window, nobody could answer.
         wanted || (window.is_none() && self.shared.permissions.next().is_some())
+    }
+
+    /// Goes online again by itself. After sign-in, Tailscale and the network can take a while.
+    fn come_back(&mut self) {
+        let Some((tries, next)) = self.returning else {
+            return;
+        };
+        match self.state() {
+            State::Starting(_) => {}
+            State::Offline | State::Failed(_) if tries > 0 => {
+                if Instant::now() >= next
+                    && let Some(address) = self.address()
+                {
+                    self.go_online(address);
+                    self.returning = Some((tries - 1, Instant::now() + RETURN_AFTER));
+                }
+            }
+            _ => self.returning = None,
+        }
     }
 
     fn answer(&mut self, event: Event, window: Option<&'static str>) -> bool {
@@ -345,8 +375,9 @@ impl Session {
         *self.caller.window.lock().unwrap() = Some(window.clone());
     }
 
-    /// Waits without a window until one is wanted. Returns false if the program ends instead.
-    fn wait(&mut self) -> bool {
+    /// Waits without a window until one is wanted. Returns false if the program ends instead, or
+    /// once `enough` says so.
+    fn wait(&mut self, mut enough: impl FnMut(&mut Self) -> bool) -> bool {
         *self.caller.window.lock().unwrap() = None;
         loop {
             let wanted = self.attend(None);
@@ -355,6 +386,9 @@ impl Session {
             }
             if wanted {
                 return true;
+            }
+            if enough(self) {
+                return false;
             }
             if let Ok(event) = self.events.recv_timeout(Duration::from_secs(1))
                 && self.answer(event, None)
@@ -385,10 +419,10 @@ impl Session {
     }
 }
 
-/// Lets only one copy run for each user. A second one asks the first to show its window.
+/// Lets only one copy run for each user.
 fn only_copy(folder: &Path, patient: bool) -> Result<Option<fs::File>> {
     fs::create_dir_all(folder)?;
-    let (file, show) = (folder.join("running"), folder.join(SHOW));
+    let file = folder.join("running");
     let mut options = fs::OpenOptions::new();
     let lock = options.read(true).write(true).create(true).truncate(false);
     let lock = lock
@@ -400,7 +434,7 @@ fn only_copy(folder: &Path, patient: bool) -> Result<Option<fs::File>> {
             Err(fs::TryLockError::WouldBlock) => {}
             // Some network drives have no locks, which is no reason not to start.
             Ok(()) | Err(fs::TryLockError::Error(_)) => {
-                let _ = fs::remove_file(show);
+                let _ = fs::remove_file(folder.join(SHOW));
                 return Ok(Some(lock));
             }
         }
@@ -408,29 +442,46 @@ fn only_copy(folder: &Path, patient: bool) -> Result<Option<fs::File>> {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-    fs::write(show, "")?;
     Ok(None)
 }
 
-/// Runs N4TSULINK until the user quits. `words` say how things were before an update.
+/// Runs N4TSULINK until the user quits. `words` say that the computer started it at sign-in, or
+/// how things were before an update.
 pub fn run(runtime: Runtime, words: &[&str]) -> Result<()> {
     let has = |word| words.contains(&word);
-    let Some(lock) = only_copy(&settings_file("")?, !words.is_empty())? else {
+    let (folder, at_sign_in) = (settings_file("")?, has(startup::WORD));
+    let Some(lock) = only_copy(&folder, !words.is_empty() && !at_sign_in)? else {
+        // The user wants to see the window of the copy that runs.
+        if !at_sign_in {
+            fs::write(folder.join(SHOW), "")?;
+        }
         return Ok(());
     };
-    let mut session = Session::new(runtime, has("online"));
+    let was_online = at_sign_in && folder.join(ONLINE).exists();
+    let mut session = Session::new(runtime, has("online") || was_online);
     let mut open = !(has("tray") && session.stays_in_tray());
     let mut quietly = ["quiet", "minimized", "tray"].into_iter().any(has);
+    let mut minimized = has("minimized");
+    if at_sign_in {
+        let until = Instant::now() + TRAY_AFTER;
+        let called = session.wait(|session| {
+            session.show_in_tray();
+            !session.keep_in_tray || session.tray.is_some() || Instant::now() >= until
+        });
+        // Without an icon, the window has to show that N4TSULINK runs.
+        open = !session.is_ending() && (called || !session.stays_in_tray());
+        (quietly, minimized) = (!called, !called);
+    }
     loop {
         if open {
-            app::open(&mut session, quietly, has("minimized") && quietly)?;
+            app::open(&mut session, quietly, minimized && quietly)?;
             quietly = false;
             // A tray that was not there yet when N4TSULINK started may be there by now.
             session.show_in_tray();
         }
         // Closing the window on a question is a no, or the question would open it again.
         session.shared.permissions.refuse(|_| true);
-        if session.is_ending() || !session.stays_in_tray() || !session.wait() {
+        if session.is_ending() || !session.stays_in_tray() || !session.wait(|_| false) {
             break;
         }
         open = true;
@@ -451,12 +502,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_second_copy_calls_the_first() {
+    fn only_one_copy_runs() {
         let folder = std::env::temp_dir().join(format!("n4tsulink-copy-{}", std::process::id()));
         let first = only_copy(&folder, false).unwrap().unwrap();
-        assert!(!folder.join(SHOW).exists());
         assert!(only_copy(&folder, false).unwrap().is_none());
-        assert!(folder.join(SHOW).exists());
+        fs::write(folder.join(SHOW), "").unwrap();
         // After an update, the new version waits for the old one to end.
         let old = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(500));

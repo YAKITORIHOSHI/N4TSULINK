@@ -140,6 +140,7 @@ n4tsulink permit run allow   # read, change or run, then allow, ask or block
 - If your link leaks, select **Replace**. The old one stops working at once.
 - **Activity** lists every command and file that apps used or were refused, up to the last 100 since you started N4TSULINK.
 - **Closing the window does not end the link.** N4TSULINK stays in the system tray, where the dot on its icon is green while you are online. A request that needs your answer opens the window again.
+- **Start when you sign in** can bring your link back without a click from you. Go offline before you quit if you do not want that.
 - Going offline ends the tunnel and the commands that apps left running, also on your other devices. **Quit N4TSULINK** in the tray menu does the same, and also ends the bridge.
 
 The secret is stored on your computer in `~/.config/n4tsulink` on Linux and `%APPDATA%\n4tsulink\config` on Windows. To check that your link works from outside, N4TSULINK looks up your computer's public name with Cloudflare's DNS service at 1.1.1.1. If your network blocks that, it skips the check. It asks GitHub for new versions, unless you turn that off. It sends nothing else to anyone but Tailscale and the apps you connect.
@@ -149,6 +150,15 @@ The secret is stored on your computer in `~/.config/n4tsulink` on Linux and `%AP
 When you close the window, N4TSULINK keeps running in the system tray with your link, the bridge and running commands. The icon opens the window again, and its menu goes online or offline and quits. Starting N4TSULINK a second time also brings the window back.
 
 To make closing the window quit instead, turn **Stay in the tray** off under **Setup**. Some Linux desktops show no tray icons, such as GNOME without the AppIndicator extension. There, closing the window always quits, so that your link never stays open unseen.
+
+## Start when you sign in
+
+Turn **Start when you sign in** on under **Setup**, and N4TSULINK opens in the system tray each time you sign in to your computer, without its window. It is off by default, and each device has its own switch.
+
+- Your link comes back by itself if you were online when N4TSULINK last ran. If Tailscale or the network is not ready yet, N4TSULINK keeps trying for a few minutes.
+- If there is no tray, or **Stay in the tray** is off, the window opens minimized, so that you can see that N4TSULINK runs.
+- The entry is only for your own account. You also find it in Task Manager under **Startup apps** on Windows, and in the settings for startup applications on Linux. If you turn it off there, the switch in N4TSULINK shows it.
+- Updates keep the entry. If you move the file, open N4TSULINK once from its new place.
 
 ## Updates
 
@@ -167,6 +177,7 @@ N4TSULINK looks for a new version when it starts and every six hours, and instal
 ## Without a window
 
 ```bash
+n4tsulink start   # open in the system tray, without the window
 n4tsulink serve   # go online and show the link, until you press Ctrl+C
 n4tsulink stdio   # for an app on this computer, which starts it by itself
 n4tsulink folders add ~/my-project   # add a project folder, or remove it, or switch it on or off

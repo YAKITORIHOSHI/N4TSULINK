@@ -7,6 +7,7 @@ mod guides;
 mod link;
 mod permissions;
 mod session;
+mod startup;
 mod theme;
 mod tools;
 mod tray;
@@ -34,6 +35,8 @@ const HELP: &str = "N4TSULINK gives any MCP app a permanent, private URL to this
 Usage: n4tsulink [COMMAND]
 
   (no command)  Open the window, or show the one that is open already
+  start         Open without the window, in the system tray. The switch under
+                Setup makes your computer do this when you sign in
   serve         Go online without a window, until you press Ctrl+C
   stdio         Serve one app on this computer, which starts this command itself
   permit        Show what apps may do
@@ -69,6 +72,7 @@ fn run() -> Result<()> {
         .as_slice()
     {
         [] => session::run(Runtime::new()?, &[]),
+        [startup::WORD] => session::run(Runtime::new()?, &[startup::WORD]),
         // How N4TSULINK starts itself after an update.
         ["resume", words @ ..] => session::run(Runtime::new()?, words),
         ["update"] => Runtime::new()?.block_on(update_now()),
