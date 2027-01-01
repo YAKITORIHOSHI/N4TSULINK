@@ -103,17 +103,13 @@ jobs:
           Stop-Process $app
           $app.WaitForExit()
           # It also starts in the tray when closing the window is to end it.
-          $settings = Join-Path ([Environment]::GetFolderPath("ApplicationData")) n4tsulink/config
-          Set-Content -NoNewline "$settings/tray" off
+          Set-Content "$env:APPDATA/n4tsulink/config/tray" off
           $app = Start-Process dist/N4TSULINK-windows-x64.exe start -PassThru -RedirectStandardError error.txt
           Start-Sleep 5
           Start-Process dist/N4TSULINK-windows-x64.exe -Wait
           Wait-Window $app
           $app.CloseMainWindow()
-          if (-not $app.WaitForExit(15000)) {
-            Get-ChildItem $settings, "$env:APPDATA/n4tsulink/config" | Format-Table FullName, Length, LastWriteTime
-            throw "Closing the window did not end the app"
-          }
+          if (-not $app.WaitForExit(15000)) { throw "Closing the window did not end the app" }
           $app = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru -RedirectStandardError error.txt
           Wait-Window $app
           Stop-Process $app
