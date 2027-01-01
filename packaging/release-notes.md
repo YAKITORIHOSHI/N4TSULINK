@@ -1,5 +1,10 @@
 N4TSULINK is in **BETA**: it works, but expect changes and tell us about [problems](https://github.com/YAKITORIHOSHI/N4TSULINK/issues).
 
+**New in 0.2.3**
+
+- **Browse for folders.** Under **Folders**, the folder picker button is now labeled **Browse**.
+- **Sliding motion everywhere.** Buttons, switches, tabs, page turns, and scrolling now slide smoothly.
+
 **New in 0.2.2**
 
 - **Online in seconds.** N4TSULINK used to wait up to five minutes for an old "not found" to go away. Now it sees at once that your link works, and Tailscale keeps your address ready for the next start. While you are offline, nothing answers there.

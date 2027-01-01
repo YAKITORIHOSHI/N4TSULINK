@@ -90,22 +90,150 @@ pub fn padded(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    let lift = if response.is_pointer_button_down_on() {
-        0.86
-    } else if response.hovered() {
-        1.12
-    } else {
-        1.0
-    };
+    let ctx = ui.ctx();
+    let hover = ctx.animate_bool_with_time_and_easing(
+        response.id.with("hover"),
+        response.hovered() && enabled,
+        0.14,
+        egui::emath::easing::cubic_out,
+    );
+    let press = ctx.animate_bool_with_time_and_easing(
+        response.id.with("press"),
+        response.is_pointer_button_down_on() && enabled,
+        0.08,
+        egui::emath::easing::cubic_out,
+    );
+    let lift = 1.0 + 0.12 * hover - 0.26 * press;
+    let visual = rect.translate(vec2(0.0, -1.5 * hover + 2.0 * press));
     let radius = CornerRadius::same((size.y / 2.0).min(17.0) as u8);
     let painter = ui.painter();
-    painter.rect_filled(rect, radius, fill.gamma_multiply_rgb(lift));
-    focus_ring(painter, rect, radius, &response);
-    painter.galley(rect.center() - text.size() / 2.0, text, ink);
+    painter.rect_filled(visual, radius, fill.gamma_multiply_rgb(lift));
+    focus_ring(painter, visual, radius, &response);
+    painter.galley(visual.center() - text.size() / 2.0, text, ink);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-trait Brighten {
+pub fn button_width(ui: &Ui, label: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(label.into(), FontId::new(13.0, bold()), INK)
+        .size()
+        .x
+        + 32.0
+}
+
+pub fn pill_layout(
+    ui: &Ui,
+    label: &str,
+    least: Vec2,
+    room: f32,
+) -> (std::sync::Arc<egui::Galley>, Vec2) {
+    let text = ui.painter().layout_no_wrap(
+        label.into(),
+        FontId::new(13.0, bold()),
+        Color32::PLACEHOLDER,
+    );
+    let size = (text.size() + vec2(room, 14.0)).max(least);
+    (text, size)
+}
+
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |from: u8, to: u8| egui::lerp(f32::from(from)..=f32::from(to), t).round() as u8;
+    Color32::from_rgb(
+        channel(a.r(), b.r()),
+        channel(a.g(), b.g()),
+        channel(a.b(), b.b()),
+    )
+}
+
+pub fn slide_towards(ctx: &egui::Context, current: &mut f32, target: f32, speed: f32) {
+    let diff = target - *current;
+    if diff.abs() <= 0.25 {
+        *current = target;
+        return;
+    }
+    let dt = ctx.input(|input| input.stable_dt).min(0.05);
+    let factor = 1.0 - (-speed * dt).exp();
+    *current += diff * factor;
+    ctx.request_repaint();
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScrollMemory {
+    target: f32,
+    current: f32,
+    max_offset: f32,
+    rect: Option<Rect>,
+}
+
+/// Vertical scroll area with smooth damped sliding for wheel and trackpad input.
+pub fn smooth_scroll<R>(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    max_height: Option<f32>,
+    auto_shrink: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let id = ui.make_persistent_id(id_salt);
+    let mut mem = ui
+        .ctx()
+        .data_mut(|data| data.get_temp::<ScrollMemory>(id))
+        .unwrap_or_default();
+
+    if let Some(rect) = mem.rect
+        && ui.is_enabled()
+        && ui.rect_contains_pointer(rect)
+        && ui.ctx().dragged_id().is_none()
+    {
+        let delta = ui.input(|input| {
+            if input.smooth_scroll_delta.y != 0.0 {
+                input.smooth_scroll_delta.y
+            } else if ui.style().always_scroll_the_only_direction {
+                input.smooth_scroll_delta.x
+            } else {
+                0.0
+            }
+        });
+        let can_up = mem.target > 0.0 && delta > 0.0;
+        let can_down = mem.target < mem.max_offset && delta < 0.0;
+        if delta != 0.0 && (can_up || can_down) {
+            ui.input_mut(|input| {
+                input.smooth_scroll_delta = Vec2::ZERO;
+            });
+            mem.target = (mem.target - delta * 1.15).clamp(0.0, mem.max_offset);
+        }
+    }
+
+    slide_towards(ui.ctx(), &mut mem.current, mem.target, 15.0);
+
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink(auto_shrink)
+        .vertical_scroll_offset(mem.current)
+        .scroll_source(
+            egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::DRAG,
+        );
+    if let Some(max_height) = max_height {
+        area = area.max_height(max_height);
+    }
+    let output = area.show(ui, add_contents);
+
+    let max_offset = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    let expected = mem.current.clamp(0.0, max_offset);
+    if (output.state.offset.y - expected).abs() > 0.01 {
+        mem.current = output.state.offset.y;
+        mem.target = output.state.offset.y;
+    } else {
+        mem.current = expected;
+        mem.target = mem.target.clamp(0.0, max_offset);
+    }
+    mem.max_offset = max_offset;
+    mem.rect = Some(output.inner_rect);
+    ui.ctx().data_mut(|data| data.insert_temp(id, mem));
+    output
+}
+
+pub trait Brighten {
     fn gamma_multiply_rgb(self, by: f32) -> Self;
 }
 
@@ -170,12 +298,12 @@ pub fn centered(painter: &Painter, at: egui::Pos2, value: &str, size: f32, color
     );
 }
 
-pub fn chevron(painter: &Painter, center: egui::Pos2, size: f32, color: Color32) {
+pub fn chevron(painter: &Painter, center: egui::Pos2, size: f32, color: Color32, direction: f32) {
     painter.line(
         vec![
-            center + vec2(-size * 0.3, -size * 0.6),
-            center + vec2(size * 0.3, 0.0),
-            center + vec2(-size * 0.3, size * 0.6),
+            center + vec2(-size * 0.3 * direction, -size * 0.6),
+            center + vec2(size * 0.3 * direction, 0.0),
+            center + vec2(-size * 0.3 * direction, size * 0.6),
         ],
         Stroke::new(2.0_f32, color),
     );
@@ -278,5 +406,27 @@ pub fn window_frame(ui: &mut Ui, bar_height: f32) {
         if response.drag_started_by(PointerButton::Primary) {
             ui.send_viewport_cmd(ViewportCommand::BeginResize(direction));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mix_interpolates_and_clamps() {
+        let a = Color32::from_rgb(0, 100, 200);
+        let b = Color32::from_rgb(100, 200, 0);
+        assert_eq!(mix(a, b, -0.5), a);
+        assert_eq!(mix(a, b, 1.5), b);
+        assert_eq!(mix(a, b, 0.5), Color32::from_rgb(50, 150, 100));
+    }
+
+    #[test]
+    fn slide_towards_snaps_within_threshold() {
+        let ctx = egui::Context::default();
+        let mut value = 10.1;
+        slide_towards(&ctx, &mut value, 10.0, 15.0);
+        assert_eq!(value, 10.0);
     }
 }

@@ -22,7 +22,9 @@ use crate::{
     permissions::{Kind, Question, Rule},
     session::Session,
     startup,
-    theme::{self, BASE, CARD, CORAL, INK, MINT, MOON, MUTED, RAISED, WELL, strong, text},
+    theme::{
+        self, BASE, Brighten as _, CARD, CORAL, INK, MINT, MOON, MUTED, RAISED, WELL, strong, text,
+    },
     tools::{computer_name, system_name},
     update,
 };
@@ -200,6 +202,10 @@ struct App<'a> {
     question: Option<(u64, Instant)>,
     /// The page of Activity that the user went back to. Until then, it is the newest one.
     page: Option<usize>,
+    last_tab: Option<Tab>,
+    tab_slide: Option<(f32, f64)>,
+    guide_slide: Option<(f32, f64)>,
+    page_slide: Option<(f32, f64)>,
     problem: Option<String>,
 }
 
@@ -222,6 +228,10 @@ impl<'a> App<'a> {
             replacing: false,
             question: None,
             page: None,
+            last_tab: None,
+            tab_slide: None,
+            guide_slide: None,
+            page_slide: None,
             problem: None,
         }
     }
@@ -347,18 +357,41 @@ impl<'a> App<'a> {
         let busy = matches!(state, State::Starting(_) | State::NeedsApproval(_))
             || self.session.is_returning();
         let online = matches!(state, State::Online(_));
+        let slide = ui.ctx().animate_bool_with_time_and_easing(
+            ui.id().with("slide"),
+            online,
+            0.28,
+            egui::emath::easing::cubic_out,
+        );
         let time = ui.input(|input| input.time) as f32;
         for index in 0..6_u8 {
             let along = f32::from(index);
-            let glow = if busy {
-                0.25 + 0.75 * (0.5 + 0.5 * (along * 0.9 - time * 5.0).cos())
-            } else if online {
-                0.15
-            } else {
-                0.15 + along * 0.15
-            };
-            let center = pos2(track.right() - 106.0 + along * 14.0, track.center().y);
-            theme::chevron(ui.painter(), center, 11.0, MOON.gamma_multiply(glow));
+            if slide < 0.99 {
+                let glow = if busy {
+                    0.25 + 0.75 * (0.5 + 0.5 * (along * 0.9 - time * 5.0).cos())
+                } else {
+                    0.15 + along * 0.15
+                };
+                let center = pos2(track.right() - 106.0 + along * 14.0, track.center().y);
+                theme::chevron(
+                    ui.painter(),
+                    center,
+                    11.0,
+                    MOON.gamma_multiply(glow * (1.0 - slide)),
+                    1.0,
+                );
+            }
+            if slide > 0.01 {
+                let glow = 0.15 + (5.0 - along) * 0.08;
+                let center = pos2(track.left() + 36.0 + along * 14.0, track.center().y);
+                theme::chevron(
+                    ui.painter(),
+                    center,
+                    11.0,
+                    MOON.gamma_multiply(glow * slide),
+                    -1.0,
+                );
+            }
         }
         if busy {
             ui.ctx().request_repaint_after(Duration::from_millis(33));
@@ -368,7 +401,8 @@ impl<'a> App<'a> {
             (_, true) => "Cancel",
             _ => "Go online",
         };
-        let place = Rect::from_min_size(track.min + vec2(8.0, 8.0), vec2(170.0, 46.0));
+        let x = egui::lerp((track.left() + 8.0)..=(track.right() - 178.0), slide);
+        let place = Rect::from_min_size(pos2(x, track.top() + 8.0), vec2(170.0, 46.0));
         ui.scope_builder(UiBuilder::new().max_rect(place), |ui| {
             if !(online || busy || address.is_some()) {
                 ui.disable();
@@ -444,9 +478,13 @@ impl<'a> App<'a> {
                     ui.painter().circle_filled(dot.center(), 4.5, color);
                     ui.vertical(|ui| {
                         ui.label(strong(title, 13.5, INK));
-                        egui::ScrollArea::vertical()
-                            .max_height((ui.available_height() - 50.0).max(40.0))
-                            .show(ui, |ui| ui.label(text(detail, 12.5, MUTED)));
+                        theme::smooth_scroll(
+                            ui,
+                            "notice_scroll",
+                            Some((ui.available_height() - 50.0).max(40.0)),
+                            true,
+                            |ui| ui.label(text(detail, 12.5, MUTED)),
+                        );
                         if let State::NeedsApproval(page) = state
                             && theme::button(ui, "Open Tailscale page", true).clicked()
                         {
@@ -664,13 +702,16 @@ impl<'a> App<'a> {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(7.0, 14.0);
             for (index, guide) in guides.iter().enumerate() {
-                if capsule(ui, guide, index == self.guide) {
+                if capsule(ui, guide, index == self.guide) && index != self.guide {
+                    let dir = if index > self.guide { 1.0 } else { -1.0 };
+                    self.guide_slide = Some((dir, ui.input(|input| input.time)));
                     self.guide = index;
                 }
             }
         });
         ui.add_space(12.0);
-        self.guide(ui, &guides[self.guide], address);
+        let dx = slide_offset(ui.ctx(), &mut self.guide_slide, 32.0, 0.18);
+        slide_horizontally(ui, dx, |ui| self.guide(ui, &guides[self.guide], address));
     }
 
     fn guide(&mut self, ui: &mut Ui, guide: &Guide, address: Option<&Address>) {
@@ -757,7 +798,9 @@ impl<'a> App<'a> {
         ui.add_space(6.0);
         if list.len() < MOST {
             ui.horizontal(|ui| {
-                let width = ui.available_width() - 186.0;
+                let buttons =
+                    theme::button_width(ui, "Add") + theme::button_width(ui, "Browse") + 16.0;
+                let width = ui.available_width() - buttons;
                 let field = Frame::new()
                     .fill(WELL)
                     .corner_radius(17)
@@ -775,7 +818,7 @@ impl<'a> App<'a> {
                 if theme::button(ui, "Add", true).clicked() || entered {
                     changed = Some(self.add_typed_folder());
                 }
-                if theme::button(ui, "Choose ...", false).clicked() && self.picker.is_none() {
+                if theme::button(ui, "Browse", false).clicked() && self.picker.is_none() {
                     let shared = Arc::clone(&shared);
                     let ctx = ui.ctx().clone();
                     self.picker = Some(self.session.runtime.spawn(async move {
@@ -994,13 +1037,10 @@ impl<'a> App<'a> {
         let shown = area.with_max_y(area.bottom() - 54.0);
         ui.painter().rect_filled(shown, 22, WELL);
         ui.scope_builder(UiBuilder::new().max_rect(shown.shrink(16.0)), |ui| {
-            let page = egui::ScrollArea::vertical()
-                .id_salt(id)
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width() - 14.0);
-                    ui.add(Label::new(text(&question.text, 12.5, INK).monospace()).wrap());
-                });
+            let page = theme::smooth_scroll(ui, id, None, false, |ui| {
+                ui.set_max_width(ui.available_width() - 14.0);
+                ui.add(Label::new(text(&question.text, 12.5, INK).monospace()).wrap());
+            });
             let end = page.state.offset.y + page.inner_rect.height();
             if end + 1.0 < page.content_size.y {
                 let place = Rect::from_center_size(shown.center_bottom(), vec2(214.0, 26.0));
@@ -1063,37 +1103,42 @@ impl<'a> App<'a> {
             return;
         }
         ui.add_space(4.0);
-        for entry in activity.page(page) {
-            Frame::new()
-                .fill(BASE)
-                .corner_radius(18)
-                .inner_margin(Margin::symmetric(16, 11))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(strong(entry.tool.replace('_', " "), 13.0, INK));
-                        let via = match &entry.via {
-                            Some(Via::From(device)) => format!("from {device}"),
-                            Some(Via::On(device)) => format!("on {device}"),
-                            None => String::new(),
-                        };
-                        ui.label(text(via, 12.0, MUTED));
-                        if entry.refused {
-                            ui.label(strong("Refused", 12.0, CORAL));
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let ago = format!("{} ago", duration(entry.at.elapsed()));
-                            ui.label(text(ago, 12.0, MUTED));
+        let dx = slide_offset(ui.ctx(), &mut self.page_slide, 32.0, 0.18);
+        slide_horizontally(ui, dx, |ui| {
+            for entry in activity.page(page) {
+                Frame::new()
+                    .fill(BASE)
+                    .corner_radius(18)
+                    .inner_margin(Margin::symmetric(16, 11))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(strong(entry.tool.replace('_', " "), 13.0, INK));
+                            let via = match &entry.via {
+                                Some(Via::From(device)) => format!("from {device}"),
+                                Some(Via::On(device)) => format!("on {device}"),
+                                None => String::new(),
+                            };
+                            ui.label(text(via, 12.0, MUTED));
+                            if entry.refused {
+                                ui.label(strong("Refused", 12.0, CORAL));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let ago = format!("{} ago", duration(entry.at.elapsed()));
+                                ui.label(text(ago, 12.0, MUTED));
+                            });
                         });
+                        if !entry.detail.is_empty() {
+                            let detail = text(entry.detail.trim(), 12.0, MUTED).monospace();
+                            ui.add(Label::new(detail).truncate());
+                        }
                     });
-                    if !entry.detail.is_empty() {
-                        let detail = text(entry.detail.trim(), 12.0, MUTED).monospace();
-                        ui.add(Label::new(detail).truncate());
-                    }
-                });
-        }
+            }
+        });
         ui.horizontal(|ui| turned = turned.or(turn(ui, place)));
         if let Some(older) = turned {
+            let dir = if older { 1.0 } else { -1.0 };
+            self.page_slide = Some((dir, ui.input(|input| input.time)));
             let page = if older { page - 1 } else { page + 1 };
             self.page = (page < newest).then_some(page);
         }
@@ -1205,24 +1250,33 @@ fn device(ui: &mut Ui, name: &str, color: egui::Color32, state: &str, detail: &s
 
 /// The first line of a card with a switch.
 fn on_or_off(ui: &mut Ui, name: &str, on: bool) -> Option<bool> {
-    let row = ui.horizontal_top(|ui| {
-        // The width and the height of the two choices.
-        let (room, middle) = (
-            vec2(ui.available_width() - 111.0, 44.0),
-            Layout::left_to_right(Align::Center),
-        );
-        ui.allocate_ui_with_layout(room, middle, |ui| {
-            ui.set_width(room.x);
-            ui.label(strong(name, 15.0, INK));
-        });
-        choose(ui, &[(true, "On"), (false, "Off")], on)
+    let row = ui.push_id(name, |ui| {
+        ui.horizontal_top(|ui| {
+            // The width and the height of the two choices.
+            let (room, middle) = (
+                vec2(ui.available_width() - 111.0, 44.0),
+                Layout::left_to_right(Align::Center),
+            );
+            ui.allocate_ui_with_layout(room, middle, |ui| {
+                ui.set_width(room.x);
+                ui.label(strong(name, 15.0, INK));
+            });
+            choose(ui, &[(true, "On"), (false, "Off")], on)
+        })
     });
-    row.inner
+    row.inner.inner
 }
 
-/// One choice out of a few, as a dark track with the current one raised.
+#[derive(Clone, Copy)]
+struct ChooseSlide {
+    x: f32,
+    width: f32,
+}
+
+/// One choice out of a few, as a dark track with the current one sliding smoothly.
 fn choose<T: Copy + PartialEq>(ui: &mut Ui, choices: &[(T, &str)], current: T) -> Option<T> {
     let mut chosen = None;
+    let slide_id = ui.id().with("choose_slide");
     Frame::new()
         .fill(WELL)
         .corner_radius(22)
@@ -1230,25 +1284,142 @@ fn choose<T: Copy + PartialEq>(ui: &mut Ui, choices: &[(T, &str)], current: T) -
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                let enabled = ui.is_enabled();
+                let mut items = Vec::with_capacity(choices.len());
                 for &(choice, name) in choices {
+                    let (galley, size) = theme::pill_layout(ui, name, vec2(0.0, 34.0), 25.0);
+                    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
                     let selected = choice == current;
-                    let (fill, ink) = if selected {
-                        (RAISED, INK)
-                    } else {
-                        (WELL, MUTED)
-                    };
-                    let response = theme::padded(ui, name, fill, ink, vec2(0.0, 34.0), 25.0);
                     response.widget_info(|| {
                         let kind = egui::WidgetType::SelectableLabel;
                         egui::WidgetInfo::selected(kind, true, selected, name)
                     });
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                     if response.clicked() {
                         chosen = Some(choice);
                     }
+                    items.push((rect, response, galley, selected));
+                }
+
+                let Some(track_left) = items.first().map(|item| item.0.min.x) else {
+                    return;
+                };
+                let selected_rect = items
+                    .iter()
+                    .find(|item| item.3)
+                    .map_or(items[0].0, |item| item.0);
+                let target_x = selected_rect.min.x - track_left;
+                let target_w = selected_rect.width();
+                let mut slide = ui
+                    .ctx()
+                    .data_mut(|data| data.get_temp::<ChooseSlide>(slide_id))
+                    .unwrap_or(ChooseSlide {
+                        x: target_x,
+                        width: target_w,
+                    });
+                theme::slide_towards(ui.ctx(), &mut slide.x, target_x, 18.0);
+                theme::slide_towards(ui.ctx(), &mut slide.width, target_w, 18.0);
+                ui.ctx().data_mut(|data| data.insert_temp(slide_id, slide));
+
+                let pill_rect = Rect::from_min_size(
+                    pos2(track_left + slide.x, selected_rect.min.y),
+                    vec2(slide.width, selected_rect.height()),
+                );
+                let ctx = ui.ctx().clone();
+                let painter = ui.painter();
+
+                for (rect, response, _, selected) in &items {
+                    if *selected {
+                        continue;
+                    }
+                    let hover = ctx.animate_bool_with_time_and_easing(
+                        response.id.with("hover"),
+                        response.hovered() && enabled,
+                        0.14,
+                        egui::emath::easing::cubic_out,
+                    );
+                    if hover > 0.01 {
+                        let radius = CornerRadius::same((rect.height() / 2.0).min(17.0) as u8);
+                        painter.rect_filled(*rect, radius, theme::mix(WELL, RAISED, 0.35 * hover));
+                    }
+                }
+
+                let active_response = items.iter().find(|item| item.3).map(|item| &item.1);
+                let active_hover = ctx.animate_bool_with_time_and_easing(
+                    slide_id.with("hover"),
+                    active_response.is_some_and(|r| r.hovered()) && enabled,
+                    0.14,
+                    egui::emath::easing::cubic_out,
+                );
+                let active_press = ctx.animate_bool_with_time_and_easing(
+                    slide_id.with("press"),
+                    active_response.is_some_and(|r| r.is_pointer_button_down_on()) && enabled,
+                    0.08,
+                    egui::emath::easing::cubic_out,
+                );
+                let lift = 1.0 + 0.12 * active_hover - 0.26 * active_press;
+                let pill_radius = CornerRadius::same((pill_rect.height() / 2.0).min(17.0) as u8);
+                painter.rect_filled(pill_rect, pill_radius, RAISED.gamma_multiply_rgb(lift));
+
+                for (rect, response, galley, _) in items {
+                    let radius = CornerRadius::same((rect.height() / 2.0).min(17.0) as u8);
+                    theme::focus_ring(painter, rect, radius, &response);
+                    let overlap = (pill_rect.right().min(rect.right())
+                        - pill_rect.left().max(rect.left()))
+                    .max(0.0)
+                        / rect.width().max(1.0);
+                    let hover = ctx.animate_bool_with_time_and_easing(
+                        response.id.with("hover"),
+                        response.hovered() && enabled,
+                        0.14,
+                        egui::emath::easing::cubic_out,
+                    );
+                    let base_ink = theme::mix(MUTED, INK, 0.45 * hover);
+                    let ink = theme::mix(base_ink, INK, overlap);
+                    painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
                 }
             });
         });
     chosen
+}
+
+fn slide_offset(
+    ctx: &egui::Context,
+    anim: &mut Option<(f32, f64)>,
+    distance: f32,
+    duration: f64,
+) -> f32 {
+    let Some((dir, started)) = *anim else {
+        return 0.0;
+    };
+    let now = ctx.input(|input| input.time);
+    let progress = ((now - started) / duration).clamp(0.0, 1.0) as f32;
+    if progress >= 1.0 {
+        *anim = None;
+        return 0.0;
+    }
+    ctx.request_repaint();
+    let eased = 1.0 - (1.0 - progress).powi(3);
+    dir * distance * (1.0 - eased)
+}
+
+fn slide_horizontally(ui: &mut Ui, dx: f32, content: impl FnOnce(&mut Ui)) {
+    if dx == 0.0 {
+        content(ui);
+        return;
+    }
+    let area = ui.available_rect_before_wrap();
+    let mut clip = ui.clip_rect();
+    clip.min.x = clip.min.x.max(area.left());
+    clip.max.x = clip.max.x.min(area.right());
+    let shifted = Rect::from_min_max(
+        pos2(area.left() + dx, area.top()),
+        pos2(area.right() + dx, f32::INFINITY),
+    );
+    ui.scope_builder(UiBuilder::new().max_rect(shifted), |ui| {
+        ui.set_clip_rect(clip);
+        content(ui);
+    });
 }
 
 /// A row of buttons along the lower edge of the area.
@@ -1265,20 +1436,32 @@ fn capsule(ui: &mut Ui, guide: &Guide, chosen: bool) -> bool {
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, chosen, guide.name)
     });
+    let ctx = ui.ctx();
+    let chosen_t = ctx.animate_bool_with_time_and_easing(
+        response.id.with("chosen"),
+        chosen,
+        0.18,
+        egui::emath::easing::cubic_out,
+    );
+    let hover_t = ctx.animate_bool_with_time_and_easing(
+        response.id.with("hover"),
+        response.hovered(),
+        0.14,
+        egui::emath::easing::cubic_out,
+    );
+    let visual = rect.translate(vec2(0.0, -2.0 * hover_t.max(chosen_t)));
     let radius = CornerRadius::same(28);
-    let fill = if chosen || response.hovered() {
-        RAISED
-    } else {
-        BASE
-    };
+    let fill = theme::mix(BASE, RAISED, chosen_t.max(hover_t));
     let painter = ui.painter();
-    painter.rect_filled(rect, radius, fill);
-    theme::focus_ring(painter, rect, radius, &response);
-    let badge = pos2(rect.center().x, rect.top() + 32.0);
-    let (disc, ink) = if chosen { (MOON, CARD) } else { (WELL, MOON) };
+    painter.rect_filled(visual, radius, fill);
+    theme::focus_ring(painter, visual, radius, &response);
+    let badge = pos2(visual.center().x, visual.top() + 32.0);
+    let disc = theme::mix(WELL, MOON, chosen_t);
+    let ink = theme::mix(MOON, CARD, chosen_t);
     painter.circle_filled(badge, 19.0, disc);
-    if chosen {
-        painter.circle(rect.center_bottom(), 5.0, MOON, Stroke::new(3.0_f32, CARD));
+    if chosen_t > 0.01 {
+        let dot = visual.center_bottom() + vec2(0.0, 5.0 * (1.0 - chosen_t));
+        painter.circle(dot, 5.0 * chosen_t, MOON, Stroke::new(3.0_f32, CARD));
     }
     theme::centered(painter, badge, guide.mark, 14.0, ink);
     theme::centered(painter, badge + vec2(0.0, 31.0), guide.name, 10.0, INK);
@@ -1393,30 +1576,55 @@ impl eframe::App for App<'_> {
                 (Tab::Permissions, "Permissions"),
                 (Tab::Activity, "Activity"),
             ];
-            if let Some(chosen) = choose(ui, &tabs, tab) {
+            let tab = if let Some(chosen) = choose(ui, &tabs, tab) {
                 self.tab = Some(chosen);
+                chosen
+            } else {
+                tab
+            };
+            if let Some(previous) = self.last_tab
+                && previous != tab
+            {
+                let dir = if (tab as usize) > (previous as usize) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                self.tab_slide = Some((dir, ui.input(|input| input.time)));
             }
+            self.last_tab = Some(tab);
             ui.add_space(12.0);
-            egui::ScrollArea::vertical()
-                .id_salt((tab as u8, self.guide, self.page))
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    // Leaves room for the scroll bar.
-                    ui.set_max_width(ui.available_width() - 14.0);
-                    match tab {
-                        Tab::Setup => {
-                            self.setup(ui, &setup);
-                            self.tray(ui);
-                            self.startup(ui);
-                            self.updates(ui, &state);
-                        }
-                        Tab::Apps => self.apps(ui, address.as_ref()),
-                        Tab::Folders => self.folders(ui),
-                        Tab::Devices => self.devices(ui),
-                        Tab::Permissions => self.permissions(ui),
-                        Tab::Activity => self.activity(ui),
-                    }
-                });
+            let area = ui.available_rect_before_wrap();
+            let dx = slide_offset(ui.ctx(), &mut self.tab_slide, 48.0, 0.22);
+            ui.scope_builder(
+                UiBuilder::new().max_rect(area.translate(vec2(dx, 0.0))),
+                |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(area));
+                    theme::smooth_scroll(
+                        ui,
+                        (tab as u8, self.guide, self.page),
+                        None,
+                        false,
+                        |ui| {
+                            // Leaves room for the scroll bar.
+                            ui.set_max_width(ui.available_width() - 14.0);
+                            match tab {
+                                Tab::Setup => {
+                                    self.setup(ui, &setup);
+                                    self.tray(ui);
+                                    self.startup(ui);
+                                    self.updates(ui, &state);
+                                }
+                                Tab::Apps => self.apps(ui, address.as_ref()),
+                                Tab::Folders => self.folders(ui),
+                                Tab::Devices => self.devices(ui),
+                                Tab::Permissions => self.permissions(ui),
+                                Tab::Activity => self.activity(ui),
+                            }
+                        },
+                    );
+                },
+            );
         });
     }
 }
@@ -1447,5 +1655,13 @@ mod tests {
         assert_eq!(text(59), "59 s");
         assert_eq!(text(60), "1 min");
         assert_eq!(text(7500), "2 h 5 min");
+    }
+
+    #[test]
+    fn slide_offset_eases_and_clears() {
+        let ctx = egui::Context::default();
+        let mut anim = Some((1.0, -0.5));
+        assert_eq!(slide_offset(&ctx, &mut anim, 48.0, 0.2), 0.0);
+        assert!(anim.is_none());
     }
 }
