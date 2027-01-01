@@ -1,5 +1,11 @@
 N4TSULINK is in **BETA**: it works, but expect changes and tell us about [problems](https://github.com/YAKITORIHOSHI/N4TSULINK/issues).
 
+**New in 0.2.2**
+
+- **Online in seconds.** N4TSULINK used to wait up to five minutes for an old "not found" to go away. Now it sees at once that your link works, and Tailscale keeps your address ready for the next start. While you are offline, nothing answers there.
+- **It tries again by itself** when the link fails, such as when Tailscale is still starting or the network was away for a while. Select **Cancel** to stop that.
+- **Start when you sign in** always opens in the system tray, also when **Stay in the tray** is off.
+
 **New in 0.2.1**
 
 - **Start when you sign in.** Turn it on under **Setup**, and N4TSULINK opens in the system tray without its window. Your link comes back by itself if you were online before. It is off until you turn it on, on each device.
@@ -7,8 +13,6 @@ N4TSULINK is in **BETA**: it works, but expect changes and tell us about [proble
 - **A switch for each project folder.** Under **Folders**, switch on the ones that apps should use now. Apps see all of them, and none comes first.
 - **Work starts in your home folder,** also when you have project folders. The app names the folder that it works in.
 - **Apps ask before they look elsewhere.** They are told to ask you in your chat when they need something outside those folders. Nothing is locked, so you can say yes.
-
-Known issue: on Windows, with **Start when you sign in** on and **Stay in the tray** off, the window may not appear after you sign in. Leave **Stay in the tray** on there.
 
 **New in 0.2.0**
 

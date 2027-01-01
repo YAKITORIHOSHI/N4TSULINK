@@ -26,8 +26,8 @@ const RESTART_AFTER: Duration = Duration::from_secs(10 * 60);
 /// How long the desktop has at sign-in to show its tray.
 const TRAY_AFTER: Duration = Duration::from_secs(30);
 /// How often, and with which pauses, the link tries to come back by itself.
-const RETURNS: u32 = 40;
-const RETURN_AFTER: Duration = Duration::from_secs(15);
+const RETURNS: u32 = 120;
+const RETURN_AFTER: Duration = Duration::from_secs(5);
 /// The name of the switch among the settings.
 const TRAY_SETTING: &str = "tray";
 /// The file that a second copy leaves for the first one.
@@ -83,8 +83,8 @@ pub struct Session {
     online: Option<(CancellationToken, JoinHandle<()>)>,
     /// Lets the user's other devices in.
     door: Option<(CancellationToken, JoinHandle<()>)>,
-    /// The link was online before an update or before this computer was off, so it comes back by
-    /// itself: how often it still tries, and when next.
+    /// The user wants to be online, so the link comes back by itself when it fails: how often it
+    /// still tries, and when next. Also after an update, or when this computer was off.
     returning: Option<(u32, Instant)>,
     caller: Arc<Caller>,
     events: mpsc::Receiver<Event>,
@@ -193,6 +193,7 @@ impl Session {
         let _ = settings_file(ONLINE).map(|file| fs::write(file, ""));
         let before = self.online.take();
         let stop = CancellationToken::new();
+        self.returning.get_or_insert((RETURNS, Instant::now()));
         let (shared, status) = (Arc::clone(&self.shared), Arc::clone(&self.status));
         *status.lock().unwrap() = State::Starting("Opening the tunnel");
         let stopped = stop.clone();
@@ -213,6 +214,11 @@ impl Session {
         if let Some((stop, _)) = &self.online {
             stop.cancel();
         }
+    }
+
+    /// Whether the link failed for now, and tries again by itself.
+    pub fn is_returning(&self) -> bool {
+        matches!(self.state(), State::Failed(_)) && self.returning.is_some()
     }
 
     /// The old link stops working, also while it is online.
@@ -259,6 +265,7 @@ impl Session {
             State::Starting(_) => (false, "Connecting", "Cancel"),
             State::NeedsApproval(_) => (false, "Needs you", "Cancel"),
             State::Online(_) => (true, "Online", "Go offline"),
+            State::Failed(_) if self.returning.is_some() => (false, "Trying again", "Cancel"),
             State::Failed(_) => (false, "Could not stay online", "Go online"),
         };
         let update = match self.updates.state() {
@@ -308,6 +315,7 @@ impl Session {
         if self.going_online {
             match self.state() {
                 State::Starting(_) => {}
+                State::Failed(_) if self.returning.is_some() => {}
                 // The window shows what to do.
                 State::NeedsApproval(_) | State::Failed(_) => {
                     self.going_online = false;
@@ -320,28 +328,30 @@ impl Session {
         wanted || (window.is_none() && self.shared.permissions.next().is_some())
     }
 
-    /// Goes online again by itself. After sign-in, Tailscale and the network can take a while.
+    /// Goes online again by itself. Tailscale and the network can be away for a while, such as
+    /// after sign-in.
     fn come_back(&mut self) {
         let Some((tries, next)) = self.returning else {
             return;
         };
-        match self.state() {
-            State::Starting(_) => {}
-            State::Offline | State::Failed(_) if tries > 0 => {
-                if Instant::now() >= next
-                    && let Some(address) = self.address()
-                {
-                    self.go_online(address);
-                    self.returning = Some((tries - 1, Instant::now() + RETURN_AFTER));
-                }
+        if self.online.as_ref().is_some_and(|(_, t)| !t.is_finished()) {
+            if matches!(self.state(), State::Online(_)) {
+                self.returning = Some((RETURNS, Instant::now()));
             }
-            _ => self.returning = None,
+        } else if tries == 0 {
+            self.returning = None;
+        } else if Instant::now() >= next
+            && let Some(address) = self.address()
+        {
+            self.go_online(address);
+            self.returning = Some((tries - 1, Instant::now() + RETURN_AFTER));
         }
     }
 
     fn answer(&mut self, event: Event, window: Option<&'static str>) -> bool {
         match event {
             Event::Open => return true,
+            Event::Switch if self.is_returning() => self.go_offline(),
             Event::Switch => match (self.state(), self.address()) {
                 (State::Offline | State::Failed(_), Some(address)) => {
                     self.going_online = true;

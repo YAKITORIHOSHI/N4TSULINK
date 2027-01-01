@@ -46,7 +46,7 @@ N4TSULINK needs [Tailscale](https://tailscale.com), which gives your computer it
 2. Open Tailscale from the Start menu and sign in.
 3. Open N4TSULINK and select **Go online**. The first time, select **Open Tailscale page** and allow Funnel. This is what lets the internet reach your link.
 
-The first time you go online can take a few minutes, because your new address has to spread across the internet. N4TSULINK waits until it can reach your link from outside before it says **Online**.
+The first time you go online can take a few minutes, because your new address has to spread across the internet. N4TSULINK waits until it can reach your link from outside before it says **Online**. After that it takes a few seconds, because Tailscale keeps your address. While you are offline, nothing answers there. To give the address up, run `tailscale serve reset`, which also removes what else you share with `tailscale serve`.
 
 ## Connect an app
 
@@ -143,7 +143,7 @@ n4tsulink permit run allow   # read, change or run, then allow, ask or block
 - **Start when you sign in** can bring your link back without a click from you. Go offline before you quit if you do not want that.
 - Going offline ends the tunnel and the commands that apps left running, also on your other devices. **Quit N4TSULINK** in the tray menu does the same, and also ends the bridge.
 
-The secret is stored on your computer in `~/.config/n4tsulink` on Linux and `%APPDATA%\n4tsulink\config` on Windows. To check that your link works from outside, N4TSULINK looks up your computer's public name with Cloudflare's DNS service at 1.1.1.1. If your network blocks that, it skips the check. It asks GitHub for new versions, unless you turn that off. It sends nothing else to anyone but Tailscale and the apps you connect.
+The secret is stored on your computer in `~/.config/n4tsulink` on Linux and `%APPDATA%\n4tsulink\config` on Windows. To check that your link works from outside, N4TSULINK looks up your computer's public name with the name servers of Tailscale's domain, which it finds with Cloudflare's DNS service at 1.1.1.1. If your network blocks that, it skips the check. It asks GitHub for new versions, unless you turn that off. It sends nothing else to anyone but Tailscale and the apps you connect.
 
 ## The system tray
 
@@ -155,7 +155,7 @@ To make closing the window quit instead, turn **Stay in the tray** off under **S
 
 Turn **Start when you sign in** on under **Setup**, and N4TSULINK opens in the system tray each time you sign in to your computer, without its window. It is off by default, and each device has its own switch.
 
-- Your link comes back by itself if you were online when N4TSULINK last ran. If Tailscale or the network is not ready yet, N4TSULINK keeps trying for a few minutes.
+- Your link comes back by itself if you were online when N4TSULINK last ran. If Tailscale or the network is not ready yet, N4TSULINK keeps trying for about ten minutes.
 - **Stay in the tray** is only about closing the window, so N4TSULINK also starts in the tray when that is off. If there is no tray, the window opens instead.
 - The entry is only for your own account. You also find it in Task Manager under **Startup apps** on Windows, and in the settings for startup applications on Linux. If you turn it off there, the switch in N4TSULINK shows it.
 - Updates keep the entry. If you move the file, open N4TSULINK once from its new place.

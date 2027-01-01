@@ -344,7 +344,8 @@ impl<'a> App<'a> {
     fn switch(&mut self, ui: &mut Ui, state: &State, address: Option<&Address>) {
         let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
         ui.painter().rect_filled(track, 31, WELL);
-        let busy = matches!(state, State::Starting(_) | State::NeedsApproval(_));
+        let busy = matches!(state, State::Starting(_) | State::NeedsApproval(_))
+            || self.session.is_returning();
         let online = matches!(state, State::Online(_));
         let time = ui.input(|input| input.time) as f32;
         for index in 0..6_u8 {
@@ -427,6 +428,9 @@ impl<'a> App<'a> {
                 }
                 .into(),
             ),
+            State::Failed(error) if self.session.is_returning() => {
+                (CORAL, "Trying again in a moment", error.clone())
+            }
             State::Failed(error) => (CORAL, "Could not stay online", error.clone()),
         };
         Frame::new()
