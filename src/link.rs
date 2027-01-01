@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::Write as _,
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
@@ -32,7 +32,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::tools::{Computer, Shared, contained};
+use crate::{
+    names,
+    tools::{Computer, Shared, contained},
+};
 
 /// Where this computer can be reached, and the secret that lets apps in.
 #[derive(Clone, Default)]
@@ -159,6 +162,11 @@ fn tailscale(arguments: &[&str]) -> Command {
 }
 
 pub async fn tailscale_json(arguments: &[&str]) -> std::io::Result<Value> {
+    let output = tailscale_says(arguments).await?;
+    Ok(serde_json::from_slice(&output).unwrap_or_default())
+}
+
+async fn tailscale_says(arguments: &[&str]) -> std::io::Result<Vec<u8>> {
     let child = contained(tailscale(arguments)).spawn()?;
     let output = timeout(
         Duration::from_secs(10),
@@ -166,7 +174,33 @@ pub async fn tailscale_json(arguments: &[&str]) -> std::io::Result<Value> {
     )
     .await
     .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    Ok(serde_json::from_slice(&output.stdout).unwrap_or_default())
+    Ok(output.stdout)
+}
+
+/// Makes Tailscale keep this computer's public name while no tunnel is open. Otherwise the name
+/// goes away with the tunnel, and after the next start, others say for minutes that it is unknown.
+async fn keep_name(host: &str) {
+    let Ok(config) = tailscale_says(&["serve", "status", "--json"]).await else {
+        return;
+    };
+    if let Some(config) = with_name(&config, host) {
+        let set = ["debug", "localapi", "POST", "serve-config", &config];
+        let _ = tailscale_says(&set).await;
+    }
+}
+
+/// Tailscale's settings with a Funnel that is off. It keeps the name, but nothing answers there.
+/// Returns none if they are fine, or if a tunnel is open, whose end must not be undone.
+fn with_name(config: &[u8], host: &str) -> Option<String> {
+    let mut config: Option<serde_json::Map<String, Value>> = serde_json::from_slice(config).ok()?;
+    let config = config.get_or_insert_default();
+    let used = |name| config.get(name).is_some_and(|value| !value.is_null());
+    if used("AllowFunnel") || used("Foreground") {
+        return None;
+    }
+    let funnel = serde_json::json!({ format!("{host}:443"): false });
+    config.insert("AllowFunnel".into(), funnel);
+    serde_json::to_string(config).ok()
 }
 
 pub async fn check_setup() -> Setup {
@@ -294,6 +328,7 @@ pub async fn run(address: Address, shared: Arc<Shared>, stop: CancellationToken,
 }
 
 async fn serve(address: &Address, shared: &Arc<Shared>, set: &impl Fn(State)) -> Result<()> {
+    keep_name(&address.host).await;
     // Any free port will do, because only the tunnel uses it.
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port().to_string();
@@ -357,9 +392,10 @@ fn approval_page(line: &str) -> Option<String> {
 /// Waits until the link works from outside. A new name takes a few minutes to spread.
 async fn wait_until_reachable(host: &str) -> Result<()> {
     let started = Instant::now();
+    let mut servers = names::servers(host).await;
     let mut lookups_failed = 0;
     loop {
-        match public_address(host).await {
+        match names::address(host, &mut servers).await {
             // Some networks block this lookup, which says nothing about the link itself.
             Err(_) if lookups_failed == 4 => return Ok(()),
             Err(_) => lookups_failed += 1,
@@ -370,34 +406,16 @@ async fn wait_until_reachable(host: &str) -> Result<()> {
             started.elapsed() < Duration::from_secs(900),
             "https://{host} cannot be reached from the internet yet. Try again in a few minutes."
         );
-        sleep(Duration::from_secs(2)).await;
+        sleep(Duration::from_secs(1)).await;
     }
 }
 
-fn client() -> reqwest::ClientBuilder {
+pub fn client() -> reqwest::ClientBuilder {
     reqwest::Client::builder().timeout(Duration::from_secs(15))
 }
 
-/// Asks a public DNS server, because Tailscale answers on this computer before others can see the name.
-async fn public_address(host: &str) -> Result<Option<SocketAddr>> {
-    let answer: Value = client()
-        .build()?
-        .get("https://1.1.1.1/dns-query")
-        .query(&[("name", host), ("type", "A")])
-        .header(header::ACCEPT, "application/dns-json")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    Ok(answer["Answer"].as_array().and_then(|answers| {
-        let address = |answer: &Value| answer["data"].as_str()?.parse::<Ipv4Addr>().ok();
-        Some((answers.iter().find_map(address)?, 443).into())
-    }))
-}
-
-async fn answers(host: &str, address: SocketAddr) -> bool {
-    let Ok(client) = client().resolve(host, address).build() else {
+async fn answers(host: &str, address: Ipv4Addr) -> bool {
+    let Ok(client) = client().resolve(host, (address, 443).into()).build() else {
         return false;
     };
     let reply = client.get(format!("https://{host}/mcp")).send().await;
@@ -544,6 +562,26 @@ mod tests {
         }
         assert!(!read_switch(&folder));
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn tailscale_keeps_the_name() {
+        let named = |config: &str| with_name(config.as_bytes(), "pc.example.ts.net");
+        for empty in ["null", "{}", r#"{"Foreground": null}"#] {
+            let config: Value = serde_json::from_str(&named(empty).unwrap()).unwrap();
+            let funnel = &config["AllowFunnel"]["pc.example.ts.net:443"];
+            assert_eq!(funnel, &json!(false), "{empty}");
+        }
+        let other = named(r#"{"TCP": {"22": {"TCPForward": "a:1"}}}"#).unwrap();
+        assert!(other.contains("TCPForward"), "the rest stays as it is");
+        for fine in [
+            "",
+            "an error",
+            r#"{"AllowFunnel": {"pc.example.ts.net:443": false}}"#,
+            r#"{"Foreground": {"1": {}}}"#,
+        ] {
+            assert_eq!(named(fine), None, "{fine}");
+        }
     }
 
     #[test]

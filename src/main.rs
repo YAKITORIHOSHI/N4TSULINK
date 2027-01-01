@@ -6,6 +6,7 @@ mod bridge;
 mod folders;
 mod guides;
 mod link;
+mod names;
 mod permissions;
 mod session;
 mod startup;
