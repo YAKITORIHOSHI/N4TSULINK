@@ -18,6 +18,7 @@ use crate::{
     bridge::{Devices, Door, Reach},
     folders::{Folder, Found, MOST, describe, home, resolve},
     guides::{Guide, guides},
+    installed,
     link::{Address, Setup, State},
     permissions::{Kind, Question, Rule},
     session::Session,
@@ -188,6 +189,8 @@ struct App<'a> {
     folders: Lookout<Vec<Found>>,
     /// Whether the system starts N4TSULINK at sign-in.
     startup: Lookout<bool>,
+    /// Whether the Windows installer put this copy here.
+    installed: bool,
     /// The folder that the user types.
     typed: String,
     /// The system's window for choosing a folder, while it is open.
@@ -219,6 +222,7 @@ impl<'a> App<'a> {
             devices: Lookout::default(),
             folders: Lookout::default(),
             startup: Lookout::default(),
+            installed: installed::is_installed(),
             typed: String::new(),
             picker: None,
             system: system_name(),
@@ -669,6 +673,23 @@ impl<'a> App<'a> {
                 }
             });
         });
+        if !self.installed {
+            ui.add_space(6.0);
+            card(ui, |ui| {
+                ui.label(strong("N4TSULINK is not installed", 14.5, INK));
+                ui.label(text(
+                    format!(
+                        "It runs from this file, and is gone when you delete it: {}. The setup file installs it, and your link, permissions and folders stay as they are.",
+                        update::executable().display()
+                    ),
+                    12.5,
+                    MUTED,
+                ));
+                if theme::button(ui, "Get the setup file", false).clicked() {
+                    ui.ctx().open_url(OpenUrl::new_tab(update::RELEASES_PAGE));
+                }
+            });
+        }
     }
 
     fn code(&mut self, ui: &mut Ui, label: &str, content: &str, shown: &str) {
@@ -1524,9 +1545,6 @@ impl eframe::App for App<'_> {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.label(strong(APP_NAME, 20.0, INK));
-                let (badge, _) = ui.allocate_exact_size(vec2(50.0, 22.0), Sense::hover());
-                ui.painter().rect_filled(badge, 11, MOON);
-                theme::centered(ui.painter(), badge.center(), "BETA", 11.0, CARD);
                 use update::State::{ByHand, Installed, NeedsPassword};
                 let found = self.session.updates.state();
                 if matches!(found, Installed(_) | NeedsPassword(_) | ByHand(..)) {

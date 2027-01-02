@@ -1,6 +1,6 @@
 [package]
 name = "n4tsulink"
-version = "0.2.3"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Give any MCP app a permanent, private URL to this computer"
@@ -32,7 +32,7 @@ eframe = { version = "0.34.3", default-features = false, features = ["glow", "wa
 eframe = { version = "0.34.3", default-features = false, features = ["wgpu_no_default_features"] }
 tray-icon = { version = "0.28", default-features = false }
 wgpu = { version = "29.0.1", default-features = false, features = ["dx12", "vulkan"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_RestartManager", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tokio = { version = "1.53", features = ["test-util"] }

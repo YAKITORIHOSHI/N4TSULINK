@@ -1,4 +1,4 @@
-# N4TSULINK `BETA`
+# N4TSULINK
 
 N4TSULINK is a self-hosted MCP URL connector made by N4TSUKI. It lets any MCP-compatible client, such as AI assistants, code editors, agents or your own scripts, run commands and work with files on your computers through a permanent Tailscale Funnel link. You go online when you need it and offline when you're done. It is designed for testing cross-platform projects on Ubuntu, Windows and Linux Mint, with authentication to keep the public link private.
 
@@ -16,9 +16,18 @@ Get the file for your computer from the [latest release](https://github.com/YAKI
 
 | Your computer | File | How to open it |
 | --- | --- | --- |
+| Windows 10 or 11 | `N4TSULINK-Setup-windows-x64.exe` | Double-click it and select **Install**. N4TSULINK is then in the Start menu, and you can delete the downloaded file. |
 | Ubuntu 22.04 or newer, Linux Mint 21 or newer | `N4TSULINK-linux-x64.deb` | Run `sudo apt install ./N4TSULINK-linux-x64.deb` in your downloads folder, then open N4TSULINK from the app menu. |
 | Another Linux | `N4TSULINK-linux-x64` | Run `chmod +x N4TSULINK-linux-x64`, then `./N4TSULINK-linux-x64`. |
-| Windows 10 or 11 | `N4TSULINK-windows-x64.exe` | Double-click it. If Windows warns about an unknown publisher, select **More info**, then **Run anyway**. The file is not signed. |
+| Windows, without installing | `N4TSULINK-windows-x64.exe` | Double-click it. N4TSULINK runs from this file, so keep it. |
+
+The Windows files are not signed, so Windows may say that it protected your PC from an unknown publisher. Select **More info**, then **Run anyway**.
+
+### Installed on Windows
+
+- Setup installs N4TSULINK for your own account, in `%LOCALAPPDATA%\Programs\N4TSULINK`, and does not ask for an administrator.
+- **If you used the single file before,** run the setup file once. It closes the N4TSULINK that is open, keeps your link, permissions and folders, and moves **Start when you sign in** to the installed copy. Then you can delete the old file. If an app on this computer starts N4TSULINK with `stdio`, give it the new path, which you find under **Apps**.
+- To remove N4TSULINK, open **Installed apps** in the settings of Windows. It asks whether to delete your settings too.
 
 ## Set it up
 
@@ -166,7 +175,7 @@ N4TSULINK looks for a new version when it starts and every six hours, and instal
 
 | Installed as | What happens |
 | --- | --- |
-| Windows exe, or the single Linux file | The new version replaces the file. It runs after the next start, or after a restart that N4TSULINK does by itself when you are offline and nobody has used it for 10 minutes. While you are online, it waits for you to select **Restart to update**. Your link comes back after a few seconds. |
+| Installed on Windows, or a single file | The new version replaces the program where it is. It runs after the next start, or after a restart that N4TSULINK does by itself when you are offline and nobody has used it for 10 minutes. While you are online, it waits for you to select **Restart to update**. Your link comes back after a few seconds. |
 | `.deb` package | The package belongs to the system, so Linux asks for your password. Select **Update ready**, or run `sudo n4tsulink update`. |
 
 - Your link, permissions and folders stay as they are.
@@ -182,11 +191,12 @@ n4tsulink serve   # go online and show the link, until you press Ctrl+C
 n4tsulink stdio   # for an app on this computer, which starts it by itself
 n4tsulink folders add ~/my-project   # add a project folder, or remove it, or switch it on or off
 n4tsulink update  # install the newest version now
+n4tsulink close   # quit the copy that is open
 n4tsulink devices # show your devices, and which of them are ready
 n4tsulink bridge off   # keep this computer apart from your other devices, or on
 ```
 
-On Windows, add `| Out-Host` in PowerShell to see the output: `.\N4TSULINK-windows-x64.exe serve | Out-Host`.
+On Windows, add `| Out-Host` in PowerShell to see the output: `& "$env:LOCALAPPDATA\Programs\N4TSULINK\N4TSULINK.exe" serve | Out-Host`.
 
 ## If something goes wrong
 
@@ -210,7 +220,7 @@ cargo test           # run the tests
 cargo build --release
 ```
 
-To publish a version, set it in `Cargo.toml`, commit, and push a tag with the same number, such as `v0.2.0`. GitHub builds, tests and publishes the files.
+To publish a version, set it in `Cargo.toml`, commit, and push a tag with the same number, such as `v1.0.0`. GitHub builds, tests and publishes the files. The Windows installer is made with [Inno Setup](https://jrsoftware.org/isinfo.php) from `packaging/windows/setup.iss`.
 
 ## License
 

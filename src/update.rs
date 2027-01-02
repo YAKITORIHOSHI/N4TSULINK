@@ -538,6 +538,7 @@ mod tests {
     #[test]
     fn a_release_names_its_version() {
         for (tag, name, version) in [
+            ("v1.0.0", "N4TSULINK 1.0.0", Some("1.0.0")),
             ("v0.3.0", "N4TSULINK 0.3.0 BETA", Some("0.3.0")),
             ("latest", "N4TSULINK 0.3.0 BETA", Some("0.3.0")),
             ("v0.3.0", "", Some("0.3.0")),

@@ -49,6 +49,10 @@ jobs:
         run: |
           mkdir dist | Out-Null
           Copy-Item target/release/n4tsulink.exe dist/N4TSULINK-windows-x64.exe
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          "version=$version" >> $env:GITHUB_ENV
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DVersion=$version" "/DProgram=$pwd\dist\N4TSULINK-windows-x64.exe" packaging/windows/setup.iss
+          if ($LASTEXITCODE) { throw "The installer could not be made" }
       - name: Open the window, close it to the tray, and start in the tray
         shell: pwsh
         run: |
@@ -113,6 +117,11 @@ jobs:
           $app = Start-Process dist/N4TSULINK-windows-x64.exe -PassThru -RedirectStandardError error.txt
           Wait-Window $app
           Stop-Process $app
+      - name: Install, update and remove it
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/windows/check-setup.ps1 -Setup dist/N4TSULINK-Setup-windows-x64.exe -Version $env:version
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -143,4 +152,4 @@ jobs:
           version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
           test "$GITHUB_REF_NAME" = "v$version"
           (cd dist && sha256sum -- * > SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" dist/* --latest --title "N4TSULINK $version BETA" --notes-file packaging/release-notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --latest --title "N4TSULINK $version" --notes-file packaging/release-notes.md

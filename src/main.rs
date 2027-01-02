@@ -5,9 +5,12 @@ mod app;
 mod bridge;
 mod folders;
 mod guides;
+mod installed;
 mod link;
 mod names;
 mod permissions;
+#[cfg(windows)]
+mod registry;
 mod session;
 mod startup;
 mod theme;
@@ -50,6 +53,7 @@ Usage: n4tsulink [COMMAND]
   devices       Show your other devices, and which of them apps can use through this one
   bridge on|off Let your devices reach each other through this computer, or not
   update        Install the newest version now
+  close         Quit the copy that is open. Ends with code 3 if there is none
   --version     Show the version
   --help        Show this text";
 
@@ -78,6 +82,14 @@ fn run() -> Result<()> {
         // How N4TSULINK starts itself after an update.
         ["resume", words @ ..] => session::run(Runtime::new()?, words),
         ["update"] => Runtime::new()?.block_on(update_now()),
+        // The installer names the program that it is about to change.
+        ["close", programs @ ..] => {
+            let programs: Vec<_> = programs.iter().map(Into::into).collect();
+            if !session::end_running(&link::settings_file("")?, &programs)? {
+                std::process::exit(3);
+            }
+            Ok(())
+        }
         ["serve"] => Runtime::new()?.block_on(serve()),
         ["stdio"] => Runtime::new()?.block_on(async {
             let shared = Arc::new(Shared::load(false));

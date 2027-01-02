@@ -118,18 +118,10 @@ Terminal=false
 
 #[cfg(windows)]
 mod system {
-    use std::{ffi::c_void, io, ptr::null_mut};
-
     use anyhow::ensure;
-    use windows_sys::Win32::{
-        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS},
-        System::Registry::{
-            HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW,
-            RegGetValueW, RegSetKeyValueW,
-        },
-    };
 
     use super::*;
+    use crate::registry;
 
     const NAME: &str = "N4TSULINK";
 
@@ -141,60 +133,20 @@ mod system {
     }
 
     /// What Windows starts.
-    fn run(place: &Place) -> Vec<u16> {
-        wide(&format!(r"{place}\Run"))
+    fn run(place: &Place) -> String {
+        format!(r"{place}\Run")
     }
 
     /// What the user has turned on or off in Task Manager or in the settings of Windows.
-    fn choices(place: &Place) -> Vec<u16> {
-        wide(&format!(r"{place}\Explorer\StartupApproved\Run"))
-    }
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().chain([0]).collect()
-    }
-
-    fn get(key: &[u16], kind: u32) -> Option<Vec<u8>> {
-        let mut data = vec![0_u8; 2048];
-        let mut size = data.len() as u32;
-        // SAFETY: Both names end with a zero, and `size` is the length of `data`.
-        let result = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                key.as_ptr(),
-                wide(NAME).as_ptr(),
-                kind,
-                null_mut(),
-                data.as_mut_ptr().cast::<c_void>(),
-                &mut size,
-            )
-        };
-        data.truncate(size as usize);
-        (result == ERROR_SUCCESS).then_some(data)
-    }
-
-    fn delete(key: &[u16]) -> Result<()> {
-        // SAFETY: Both names end with a zero.
-        let result =
-            unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), wide(NAME).as_ptr()) };
-        match result {
-            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
-            error => Err(io::Error::from_raw_os_error(error as i32).into()),
-        }
+    fn choices(place: &Place) -> String {
+        format!(r"{place}\Explorer\StartupApproved\Run")
     }
 
     pub fn read(place: &Place) -> Option<Entry> {
-        let command: Vec<u16> = get(&run(place), RRF_RT_REG_SZ)?
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .take_while(|letter| *letter != 0)
-            .collect();
-        let command = String::from_utf16(&command).ok()?;
+        let command = registry::text(&run(place), NAME)?;
         let program = command.strip_prefix('"')?.split_once('"')?.0;
         // Windows sets the lowest bit when the user turns a program off.
-        let choice = get(&choices(place), RRF_RT_REG_BINARY);
+        let choice = registry::binary(&choices(place), NAME);
         let off = choice.is_some_and(|choice| choice.first().is_some_and(|first| first & 1 == 1));
         Some(Entry {
             on: !off,
@@ -203,31 +155,18 @@ mod system {
     }
 
     pub fn write(place: &Place, program: &str) -> Result<()> {
-        let command = wide(&format!("\"{program}\" {WORD}"));
+        let command = format!("\"{program}\" {WORD}");
         ensure!(
-            command.len() <= 260,
+            registry::wide(&command).len() <= 260,
             "Windows allows only shorter paths there. Move N4TSULINK to another folder"
         );
-        // SAFETY: Both names end with a zero, and the size is that of the command.
-        let result = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                run(place).as_ptr(),
-                wide(NAME).as_ptr(),
-                REG_SZ,
-                command.as_ptr().cast::<c_void>(),
-                size_of_val(command.as_slice()) as u32,
-            )
-        };
-        if result != ERROR_SUCCESS {
-            return Err(io::Error::from_raw_os_error(result as i32).into());
-        }
-        delete(&choices(place))
+        registry::set_text(&run(place), NAME, &command)?;
+        Ok(registry::delete(&choices(place), NAME)?)
     }
 
     pub fn remove(place: &Place) -> Result<()> {
-        delete(&run(place))?;
-        delete(&choices(place))
+        registry::delete(&run(place), NAME)?;
+        Ok(registry::delete(&choices(place), NAME)?)
     }
 
     #[cfg(test)]
@@ -235,29 +174,15 @@ mod system {
         use windows_sys::Win32::System::Registry::REG_BINARY;
 
         let choice = [3_u8, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
-        // SAFETY: Both names end with a zero, and the size is that of the choice.
-        let result = unsafe {
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                choices(place).as_ptr(),
-                wide(NAME).as_ptr(),
-                REG_BINARY,
-                choice.as_ptr().cast::<c_void>(),
-                choice.len() as u32,
-            )
-        };
-        assert_eq!(result, ERROR_SUCCESS);
+        registry::set(&choices(place), NAME, REG_BINARY, &choice).unwrap();
     }
 
     #[cfg(test)]
     pub fn forget(place: &Place) {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+
         // SAFETY: The name ends with a zero.
-        unsafe {
-            windows_sys::Win32::System::Registry::RegDeleteTreeW(
-                HKEY_CURRENT_USER,
-                wide(place).as_ptr(),
-            );
-        }
+        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, registry::wide(place).as_ptr()) };
     }
 }
 

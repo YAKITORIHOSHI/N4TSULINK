@@ -2176,7 +2176,7 @@ dependencies = [
 
 [[package]]
 name = "n4tsulink"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",

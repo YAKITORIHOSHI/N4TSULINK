@@ -2,18 +2,18 @@
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use eframe::egui;
 use tokio::{runtime::Runtime, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    app, bridge,
+    app, bridge, installed,
     link::{self, Address, Setup, State, Status, load_switch, save_switch, settings_file},
     startup,
     tools::Shared,
@@ -30,8 +30,12 @@ const RETURNS: u32 = 120;
 const RETURN_AFTER: Duration = Duration::from_secs(5);
 /// The name of the switch among the settings.
 const TRAY_SETTING: &str = "tray";
+/// The file that the copy that runs keeps locked.
+const RUNNING: &str = "running";
 /// The file that a second copy leaves for the first one.
 const SHOW: &str = "show";
+/// The file that asks the copy that runs to end.
+const QUIT: &str = "quit";
 /// The file that is there from the time the user goes online until they go offline.
 const ONLINE: &str = "online";
 
@@ -102,6 +106,7 @@ pub struct Session {
 impl Session {
     fn new(runtime: Runtime, returning: bool) -> Self {
         startup::mend();
+        installed::mend();
         if !returning {
             let _ = settings_file(ONLINE).map(fs::remove_file);
         }
@@ -141,8 +146,10 @@ impl Session {
         runtime.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                if settings_file(SHOW).is_ok_and(|file| fs::remove_file(file).is_ok()) {
-                    asked.call(Event::Open);
+                for (name, event) in [(SHOW, Event::Open), (QUIT, Event::Quit)] {
+                    if settings_file(name).is_ok_and(|file| fs::remove_file(file).is_ok()) {
+                        asked.call(event);
+                    }
                 }
             }
         });
@@ -436,7 +443,7 @@ impl Session {
 /// Lets only one copy run for each user.
 fn only_copy(folder: &Path, patient: bool) -> Result<Option<fs::File>> {
     fs::create_dir_all(folder)?;
-    let file = folder.join("running");
+    let file = folder.join(RUNNING);
     let mut options = fs::OpenOptions::new();
     let lock = options.read(true).write(true).create(true).truncate(false);
     let lock = lock
@@ -448,7 +455,9 @@ fn only_copy(folder: &Path, patient: bool) -> Result<Option<fs::File>> {
             Err(fs::TryLockError::WouldBlock) => {}
             // Some network drives have no locks, which is no reason not to start.
             Ok(()) | Err(fs::TryLockError::Error(_)) => {
-                let _ = fs::remove_file(folder.join(SHOW));
+                for call in [SHOW, QUIT] {
+                    let _ = fs::remove_file(folder.join(call));
+                }
                 return Ok(Some(lock));
             }
         }
@@ -457,6 +466,42 @@ fn only_copy(folder: &Path, patient: bool) -> Result<Option<fs::File>> {
         }
     }
     Ok(None)
+}
+
+/// Ends the copy that runs, and whatever else uses one of these `programs`, so that an installer
+/// can change them. Returns whether a copy ran.
+pub fn end_running(folder: &Path, programs: &[PathBuf]) -> Result<bool> {
+    let ends_within = |seconds| -> Result<bool> {
+        let until = Instant::now() + Duration::from_secs(seconds);
+        loop {
+            if only_copy(folder, false)?.is_some() {
+                return Ok(true);
+            }
+            if Instant::now() >= until {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let ran = !ends_within(0)?;
+    if ran {
+        let call = folder.join(QUIT);
+        fs::write(&call, "")?;
+        // Versions before 1.0.0 do not know the call, so they leave it there.
+        if !ends_within(2)? && !call.exists() {
+            ends_within(10)?;
+        }
+        let _ = fs::remove_file(call);
+    }
+    #[cfg(windows)]
+    installed::end_users_of(&[&[folder.join(RUNNING)], programs].concat())?;
+    #[cfg(not(windows))]
+    let _ = programs;
+    ensure!(
+        ends_within(10)?,
+        "N4TSULINK still runs. Quit it from its icon in the system tray"
+    );
+    Ok(ran)
 }
 
 /// Runs N4TSULINK until the user quits. `words` say that the computer started it at sign-in, or
@@ -532,6 +577,27 @@ mod tests {
         assert!(only_copy(&folder, true).unwrap().is_some());
         assert!(!folder.join(SHOW).exists(), "an old call is forgotten");
         old.join().unwrap();
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_installer_can_end_the_copy_that_runs() {
+        let folder = std::env::temp_dir().join(format!("n4tsulink-end-{}", std::process::id()));
+        assert!(!end_running(&folder, &[]).unwrap());
+        let copy = only_copy(&folder, false).unwrap().unwrap();
+        let call = folder.join(QUIT);
+        let running = std::thread::spawn(move || {
+            while fs::remove_file(&call).is_err() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // It has to close its tunnel first.
+            std::thread::sleep(Duration::from_millis(2500));
+            drop(copy);
+        });
+        assert!(end_running(&folder, &[]).unwrap());
+        assert!(running.is_finished());
+        assert!(!end_running(&folder, &[]).unwrap());
+        assert!(!folder.join(QUIT).exists(), "the next copy must stay open");
         fs::remove_dir_all(folder).unwrap();
     }
 }
